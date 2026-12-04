@@ -37,8 +37,18 @@ _RE_FILE_LINK = re.compile(r"\[\[\s*(?:文件|File|Image|图像|Media)\s*:[^\]]*
 _RE_WIKILINK = re.compile(r"\[\[(?:[^|\]]*\|)*([^|\]]+)\]\]")
 _RE_EXTLINK = re.compile(r"\[https?://\S+\s+([^\]]+)\]")
 _RE_MATERIAL = re.compile(r"\{\{材料消耗\|([^|{}]+)\|([^|{}]+)(?:\|[^{}]*)?\}\}")
+# 变动数值 / 变动数值lite 存在多参数形态：{{变动数值|5%|-}}、{{变动数值lite|up|蓝|+20%}}、{{变动数值lite||橙|整句效果}}
+_RE_VALUE_CHANGE_TPL = re.compile(r"\{\{(?:变动数值lite|变动数值)\|([^{}]*)\}\}", re.I)
+# PRTS 星号/加号/正负数值模板：{{*|10%|+10%}}、{{**|30%|-70%}}、{{+|1|更容易受到攻击}}、{{±|原式|显示文案}} 或 {{±|单参}}
+_RE_STAR_TPL = re.compile(r"\{\{(?:\*{1,2}|\+|±)\|([^{}|]*)(?:\|([^{}|]+))?(?:\|[^{}]*)?\}\}")
+# PRTS 修正/注音/技能类型模板：保留第 1 参数正文
+_RE_FIX_TPL = re.compile(r"\{\{(?:修正lite|修正|ruby|注|tooltip|技能类型)\|([^{}|]+)(?:\|[^{}]*)?\}\}", re.I)
+# PRTS 敌方异常效果模板 {{异常效果|眩晕|免疫}} -> 免疫眩晕；{{异常效果|冻结}} -> 冻结
+_RE_STATUS_TPL = re.compile(r"\{\{异常效果\|([^{}|]+)(?:\|([^{}|]+))?(?:\|[^{}]*)?\}\}")
+# color/colour 第 1 参数是颜色码，第 2 参数才是正文
+_RE_COLOR_TPL = re.compile(r"\{\{(?:color|colour)\|[^|{}]+\|([^{}|]+)(?:\|[^{}]*)?\}\}", re.I)
 _RE_INLINE_TPL = re.compile(
-    r"\{\{(?:color|colour|变动数值lite|变动数值|术语|黑幕|ruby|lj|注释|提示|b|u)\|(?:[^{}]*\|)?([^{}|]+)\}\}",
+    r"\{\{(?:术语|黑幕|lj|注释|提示|b|u)\|(?:[^{}]*\|)?([^{}|]+)\}\}",
     re.I,
 )
 _RE_OTHER_TPL = re.compile(r"\{\{[^{}]*\}\}")
@@ -51,16 +61,41 @@ _RE_TABLE_CELL_SPLIT = re.compile(r"\|\||!!|\||!")
 _RE_CATEGORY_LINE = re.compile(r"^[ \t]*分类[:：].*$", re.M)
 
 
+def detect_image_mime(raw: bytes, content_type: str = "") -> tuple[str, str]:
+    """按文件魔数精准识别图片 MIME 与扩展名，避免磁盘缓存读取把 JPEG/WEBP 错标成 PNG。"""
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", ".png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", ".jpg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif", ".gif"
+    ct = (content_type or "").lower()
+    if "webp" in ct:
+        return "image/webp", ".webp"
+    if "jpeg" in ct or "jpg" in ct:
+        return "image/jpeg", ".jpg"
+    if "gif" in ct:
+        return "image/gif", ".gif"
+    return "image/png", ".png"
+
+
 RECRUIT_TAG_ALIAS: dict[str, str] = {
-    "高资": "高级资深干员", "高级资深": "高级资深干员",
-    "资深": "资深干员",
-    "机械": "支援机械", "小车": "支援机械",
+    "高资": "高级资深干员", "高级资深": "高级资深干员", "高姿": "高级资深干员",
+    "资深": "资深干员", "姿深": "资深干员",
+    "机械": "支援机械", "小车": "支援机械", "机器人": "支援机械", "支援机": "支援机械",
     "高台": "远程位", "远程": "远程位",
     "地面": "近战位", "近战": "近战位",
-    "狙击": "狙击干员", "术师": "术师干员", "近卫": "近卫干员",
-    "先锋": "先锋干员", "重装": "重装干员", "医疗": "医疗干员",
-    "辅助": "辅助干员", "特种": "特种干员",
-    "回费": "费用回复", "快活": "快速复活",
+    "狙击": "狙击干员", "术师": "术师干员", "术士": "术师干员", "法师": "术师干员",
+    "近卫": "近卫干员", "先锋": "先锋干员", "重装": "重装干员", "盾": "重装干员",
+    "医疗": "医疗干员", "奶妈": "医疗干员", "辅助": "辅助干员", "特种": "特种干员",
+    "回费": "费用回复", "产费": "费用回复",
+    "快活": "快速复活", "复活": "快速复活",
+    "群伤": "群攻", "群体": "群攻", "aoe": "群攻",
+    "减益": "削弱", "破甲": "削弱",
+    "控制": "控场", "推拉": "位移", "强制位移": "位移",
+    "元素损伤": "元素",
 }
 
 RECRUIT_CANONICAL_TAGS: tuple[str, ...] = (
@@ -281,12 +316,54 @@ def clean_wiki_text(text: str) -> str:
     s = _RE_REFERENCES.sub("", s)
     s = _RE_BR_TAG.sub("\n", s)
     s = _RE_MATERIAL.sub(lambda m: f"{m.group(1).strip()}×{m.group(2).strip()}", s)
-    # 多轮展开常见内联格式模板
-    for _ in range(3):
-        ns = _RE_INLINE_TPL.sub(r"\1", s)
-        if ns == s:
+    # 多轮展开常见内联格式模板（按嵌套顺序先拆 color 再拆 {{*|...}} / {{修正|...}} / {{异常效果|...}}）
+    def _fmt_status(m: re.Match[str]) -> str:
+        eff = m.group(1).strip()
+        mode = (m.group(2) or "").strip()
+        if mode == "免疫":
+            return f"免疫{eff}"
+        return f"{eff}{mode}" if mode else eff
+
+    _VAL_META_TOKENS = {
+        "up", "down", "+", "-", "add", "sub", "inc", "dec", "same", "none",
+        "蓝", "橙", "红", "绿", "黄", "紫", "灰", "白", "黑", "青",
+        "blue", "orange", "red", "green", "yellow", "purple", "gray", "grey", "white", "black",
+    }
+
+    def _fmt_val_change(m: re.Match[str]) -> str:
+        parts = [p.strip() for p in m.group(1).split("|")]
+        kept = [
+            p for p in parts
+            if p
+            and "=" not in p
+            and p.lower() not in _VAL_META_TOKENS
+            and not p.startswith("#")
+        ]
+        if kept:
+            return kept[-1]
+        for p in reversed(parts):
+            if p and "=" not in p:
+                return p
+        return ""
+
+    def _fmt_star_tpl(m: re.Match[str]) -> str:
+        p1 = (m.group(1) or "").strip()
+        p2 = (m.group(2) or "").strip()
+        return p2 if p2 else p1
+
+    # 先剥离文件链接与内部 Wiki 链接（避免 {{±|[[数值范围|嘲讽等级]]}} 中内层 | 切偏外层模板参数）
+    s = _RE_FILE_LINK.sub("", s)
+    s = _RE_WIKILINK.sub(r"\1", s)
+    for _ in range(4):
+        prev = s
+        s = _RE_COLOR_TPL.sub(r"\1", s)
+        s = _RE_VALUE_CHANGE_TPL.sub(_fmt_val_change, s)
+        s = _RE_STAR_TPL.sub(_fmt_star_tpl, s)
+        s = _RE_FIX_TPL.sub(r"\1", s)
+        s = _RE_STATUS_TPL.sub(_fmt_status, s)
+        s = _RE_INLINE_TPL.sub(r"\1", s)
+        if s == prev:
             break
-        s = ns
     s = _RE_FILE_LINK.sub("", s)
     s = _RE_WIKILINK.sub(r"\1", s)
     s = _RE_EXTLINK.sub(r"\1", s)
@@ -360,7 +437,7 @@ class PRTSClient:
         matcher: ArknightsContextMatcher,
         *,
         api_url: str = "https://prts.wiki/api.php",
-        user_agent: str = "MaiBot-ArknightsWiki/0.3.0 (+https://github.com/Allure-Gui/maibot-arknights-wiki)",
+        user_agent: str = "MaiBot-ArknightsWiki/0.4.0 (+https://github.com/Allure-Gui/maibot-arknights-wiki)",
         timeout_seconds: float = 12.0,
         min_interval_ms: int = 500,
         page_ttl_hours: int = 168,
@@ -369,14 +446,15 @@ class PRTSClient:
         self.store = store
         self.matcher = matcher
         self.api_url = api_url.strip() or "https://prts.wiki/api.php"
-        self.user_agent = user_agent.strip() or "MaiBot-ArknightsWiki/0.3.0"
+        self.user_agent = user_agent.strip() or "MaiBot-ArknightsWiki/0.4.0"
         self.timeout_seconds = max(3.0, float(timeout_seconds))
         self.min_interval = max(0.3, float(min_interval_ms) / 1000.0)
         self.page_ttl_seconds = max(3600.0, float(page_ttl_hours) * 3600.0)
         self.thumb_width = max(0, int(thumb_width))
 
         self._sem = asyncio.Semaphore(2)
-        self._cdn_sem = asyncio.Semaphore(6)
+        # media.prts.wiki 静态 CDN 图床并发度提至 12（API 依然严守 Semaphore(2) 合规节流）
+        self._cdn_sem = asyncio.Semaphore(12)
         self._rate_lock = asyncio.Lock()
         self._last_req_ts = 0.0
         self._cooldown_until = 0.0
@@ -388,6 +466,8 @@ class PRTSClient:
         self._mem_uris: OrderedDict[str, str] = OrderedDict()
         # 图标负缓存：PRTS 上不存在的文件名 -> 记录时间，避免每次出卡都重复查询
         self._mem_miss: dict[str, float] = {}
+        # Single-flight 并发合并表：同一页面并发查询共享一次网络往返
+        self._inflight_pages: dict[str, asyncio.Task[Optional[tuple[str, bool]]]] = {}
 
     def clear_memory_cache(self) -> None:
         """清空 L1 内存热缓存。"""
@@ -401,6 +481,7 @@ class PRTSClient:
             self._http = httpx.AsyncClient(
                 timeout=self.timeout_seconds,
                 follow_redirects=True,
+                limits=httpx.Limits(max_connections=24, max_keepalive_connections=12, keepalive_expiry=60.0),
                 headers={"User-Agent": self.user_agent, "Accept-Encoding": "gzip, deflate"},
             )
         return self._http
@@ -523,45 +604,67 @@ class PRTSClient:
         return best
 
     async def fetch_wikitext(self, title: str, *, force_refresh: bool = False) -> Optional[tuple[str, bool]]:
-        """获取并缓存 PRTS 页面的 Wikitext，返回 (wikitext, is_operator)。"""
+        """获取并缓存 PRTS 页面的 Wikitext（带 single-flight 并发合并），返回 (wikitext, is_operator)。"""
         if not force_refresh:
             cached = await asyncio.to_thread(self.store.get_page, title, self.page_ttl_seconds)
             if cached is not None:
                 return cached
 
-        data = await self._api(
-            {
-                "action": "query",
-                "titles": title,
-                "redirects": 1,
-                "prop": "revisions",
-                "rvprop": "content",
-                "rvslots": "main",
-            }
-        )
-        pages = data.get("query", {}).get("pages", {})
-        for pid, pinfo in pages.items():
-            if int(pid) <= 0:
-                continue
-            revs = pinfo.get("revisions") or []
-            if not revs:
-                continue
-            content = str(revs[0].get("slots", {}).get("main", {}).get("*") or "")
-            if not content:
-                continue
-            canonical = str(pinfo.get("title") or title).strip()
-            is_op = "{{CharinfoV2" in content or "{{干员信息" in content
-            await asyncio.to_thread(self.store.put_page, canonical, content, is_op)
-            if canonical != title:
-                await asyncio.to_thread(self.store.put_redirect, title, canonical)
-            return content, is_op
-        return None
+        inflight_key = title.strip().lower()
+        if not force_refresh and inflight_key in self._inflight_pages:
+            return await asyncio.shield(self._inflight_pages[inflight_key])
+
+        async def _do_fetch() -> Optional[tuple[str, bool]]:
+            data = await self._api(
+                {
+                    "action": "query",
+                    "titles": title,
+                    "redirects": 1,
+                    "prop": "revisions",
+                    "rvprop": "content",
+                    "rvslots": "main",
+                }
+            )
+            pages = data.get("query", {}).get("pages", {})
+            for pid, pinfo in pages.items():
+                if int(pid) <= 0:
+                    continue
+                revs = pinfo.get("revisions") or []
+                if not revs:
+                    continue
+                content = str(revs[0].get("slots", {}).get("main", {}).get("*") or "")
+                if not content:
+                    continue
+                canonical = str(pinfo.get("title") or title).strip()
+                is_op = "{{CharinfoV2" in content or "{{干员信息" in content
+                await asyncio.to_thread(self.store.put_page, canonical, content, is_op)
+                if canonical != title:
+                    await asyncio.to_thread(self.store.put_redirect, title, canonical)
+                return content, is_op
+            return None
+
+        task = asyncio.create_task(_do_fetch())
+        self._inflight_pages[inflight_key] = task
+
+        def _cleanup_page(done_task: asyncio.Task[Optional[tuple[str, bool]]]) -> None:
+            if self._inflight_pages.get(inflight_key) is done_task:
+                self._inflight_pages.pop(inflight_key, None)
+            if not done_task.cancelled():
+                try:
+                    done_task.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_cleanup_page)
+        return await asyncio.shield(task)
 
     async def query_wiki(self, target: str, section: str = "overview", detail: str = "") -> str:
         """统一对外查询入口：返回紧凑、LLM 友好的结构化摘要。"""
         sec = (section or "overview").strip().lower()
-        if sec in ("events", "event", "活动", "卡池", "寻访"):
-            return await self.query_current_events()
+        if sec in ("gacha", "pool", "卡池", "寻访"):
+            return await self.query_current_events(focus="gacha")
+        if sec in ("events", "event", "活动"):
+            return await self.query_current_events(focus="events")
         if sec in ("enemy", "boss", "敌人", "领袖"):
             return await self.query_enemy(target, detail=detail)
         if sec in ("voice", "voices", "语音", "台词"):
@@ -1325,10 +1428,14 @@ class PRTSClient:
             for cache_key, fn in pending.items():
                 raw = disk.get(cache_key)
                 if raw:
-                    result[fn] = self._mem_uris[cache_key] = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+                    mime, _ = detect_image_mime(raw)
+                    uri = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+                    self._mem_uris[cache_key] = uri
+                    self._mem_uris.move_to_end(cache_key)
+                    result[fn] = uri
                 else:
                     missing.append(fn)
-            while len(self._mem_uris) > 256:
+            while len(self._mem_uris) > 640:
                 self._mem_uris.popitem(last=False)
 
         if not missing:
@@ -1387,7 +1494,9 @@ class PRTSClient:
         if len(self._mem_miss) > 512:
             self._mem_miss = {k: t for k, t in self._mem_miss.items() if miss_now - t < 21600.0}
 
-        # 从 media.prts.wiki 静态 CDN 受控并发拉取小图标（6 并发，约 200ms 完成）
+        # 从 media.prts.wiki 静态 CDN 受控并发拉取小图标（12 并发 + 完毕后单事务批量落盘，大幅加速冷启动出卡）
+        disk_batch: list[tuple[str, bytes, str, str]] = []
+
         async def _download_one(fn: str, url: str) -> None:
             try:
                 async with self._cdn_sem:
@@ -1402,12 +1511,12 @@ class PRTSClient:
                 if not raw:
                     return
                 cache_key = f"icon:{fn}@{thumb_width}"
-                await asyncio.to_thread(self.store.put_image_bytes, cache_key, raw, url, ".png")
-                ct = resp.headers.get("content-type", "").lower()
-                mime = "image/webp" if "webp" in ct else ("image/jpeg" if "jpeg" in ct else "image/png")
+                mime, ext = detect_image_mime(raw, resp.headers.get("content-type", ""))
+                disk_batch.append((cache_key, raw, url, ext))
                 uri = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
                 self._mem_uris[cache_key] = uri
-                if len(self._mem_uris) > 256:
+                self._mem_uris.move_to_end(cache_key)
+                while len(self._mem_uris) > 640:
                     self._mem_uris.popitem(last=False)
                 result[fn] = uri
             except Exception:
@@ -1415,6 +1524,8 @@ class PRTSClient:
 
         if url_map:
             await asyncio.gather(*(_download_one(fn, u) for fn, u in url_map.items()))
+        if disk_batch:
+            await asyncio.to_thread(self.store.put_image_bytes_many, disk_batch)
         # 只按本次请求实际取得的图片或明确缺失的文件判断。
         return result, all(fn in result or fn in confirmed_missing for fn in missing)
 
@@ -1453,7 +1564,7 @@ class PRTSClient:
         has_base = any(k in focus for k in ("7级", "七级", "基础", "技能7"))
         has_skill_specific = any(k in focus for k in ("专精", "专三", "专一", "专二", "一技能", "二技能", "三技能", "1技能", "2技能", "3技能"))
         has_skill = has_skill_specific or ("技能" in focus and not has_base)
-        has_mod = any(k in focus for k in ("模组", "mod"))
+        has_mod = bool(re.search(r"模组|mod|[123一二三xyδΔα]模|特限模", focus))
         default_all = not (has_elite or has_base or has_skill or has_mod) or "全" in focus
 
         totals: dict[str, int] = {}
@@ -1484,24 +1595,80 @@ class PRTSClient:
                 included.append("技能Lv.2~7")
 
         if default_all or has_skill:
-            focus_clean = re.sub(r"精[一二12]|模组[123一二三]?|专[一二三123]", "", focus)
+            focus_clean = re.sub(r"精[一二12]|模组[123一二三xyδΔα]*|专[一二三123]", "", focus)
             spec_idx = [num for cn, num in (("一", 1), ("二", 2), ("三", 3)) if cn in focus_clean or str(num) in focus_clean]
+            # 精确识别专精目标等级（如 专一 / 专二 / 专三 / 仅专二）
+            only_exact = any(k in focus for k in ("仅专", "只专", "单专"))
+            has_m1 = "专一" in focus or "专1" in focus
+            has_m2 = "专二" in focus or "专2" in focus
+            has_m3 = "专三" in focus or "专3" in focus
+            if has_m1 or has_m2 or has_m3:
+                if only_exact or sum(bool(x) for x in (has_m1, has_m2, has_m3)) >= 2:
+                    allowed_m = {lbl for cond, lbl in ((has_m1, "专一"), (has_m2, "专二"), (has_m3, "专三")) if cond}
+                    m_lbl = "/".join(lbl for lbl in ("专一", "专二", "专三") if lbl in allowed_m)
+                elif has_m3:
+                    allowed_m = {"专一", "专二", "专三"}
+                    m_lbl = "专三"
+                elif has_m2:
+                    allowed_m = {"专一", "专二"}
+                    m_lbl = "专一~专二"
+                else:
+                    allowed_m = {"专一"}
+                    m_lbl = "专一"
+            else:
+                allowed_m = {"专一", "专二", "专三"}
+                m_lbl = "专三"
             for g in op.get("skill_mastery_mats") or []:
                 if spec_idx and g["index"] not in spec_idx:
                     continue
-                for st in g.get("stages") or []:
+                picked_stages = [st for st in (g.get("stages") or []) if st.get("stage") in allowed_m]
+                for st in picked_stages:
                     _add_items(st["items"])
-                included.append(f"{g['index']}技能专三")
+                if picked_stages:
+                    included.append(f"{g['index']}技能{m_lbl}")
 
         if default_all or has_mod:
             mods = op.get("modules") or []
-            target_mods = mods[:1] if (default_all and len(mods) > 1 and "全模组" not in focus) else mods
+            # 支持按 1模/2模/3模、模组1/2/3 或 X/Y/Δ/α 精准指定模组
+            mod_idx_want: list[int] = []
+            for cn, num in (("一", 1), ("二", 2), ("三", 3)):
+                if f"{cn}模" in focus or f"{num}模" in focus or f"模组{cn}" in focus or f"模组{num}" in focus:
+                    mod_idx_want.append(num)
+            mod_type_want: list[str] = []
+            for tk, aliases in (
+                ("x", ("x模", "模组x")),
+                ("y", ("y模", "模组y")),
+                ("δ", ("δ模", "Δ模", "delta模", "德尔塔模", "模组δ", "模组delta")),
+                ("α", ("α模", "alpha模", "特限模")),
+            ):
+                if any(a.lower() in focus for a in aliases):
+                    mod_type_want.append(tk)
+
+            if mod_idx_want or mod_type_want:
+                target_mods = [
+                    m for idx, m in enumerate(mods, 1)
+                    if (idx in mod_idx_want)
+                    or any(tk in str(m.get("type") or "").lower() for tk in mod_type_want)
+                ]
+                if not target_mods:
+                    target_mods = mods
+            elif default_all and len(mods) > 1 and "全模组" not in focus:
+                target_mods = mods[:1]
+            else:
+                target_mods = mods
+
+            # 支持指定模组等级（如 模组1级 / 模组2级）
+            mod_lv_m = re.search(r"模组[^\d]{0,3}([123])级|([123])级模组", focus)
+            max_mod_lv = int(mod_lv_m.group(1) or mod_lv_m.group(2)) if mod_lv_m else 3
+            allowed_mod_lvs = {f"Lv.{lv}" for lv in range(1, max_mod_lv + 1)}
+            lv_tag = f"Lv.1~{max_mod_lv}" if max_mod_lv > 1 else "Lv.1"
             for m in target_mods:
-                for st in m.get("stages") or []:
+                picked_m_stages = [st for st in (m.get("stages") or []) if st.get("stage") in allowed_mod_lvs]
+                for st in picked_m_stages:
                     _add_items(st["items"])
-                if m.get("stages"):
+                if picked_m_stages:
                     mtype = f"({m['type']})" if m.get("type") else ""
-                    included.append(f"模组{mtype}Lv.1~3")
+                    included.append(f"模组{mtype}{lv_tag}")
 
         if not totals:
             return {"ok": False, "error": f"未找到「{op['name']}」对应范围的材料数据。"}
@@ -1905,9 +2072,71 @@ class PRTSClient:
         data = await self.get_current_events_struct()
         return self.format_current_events_text(data, focus=focus)
 
+    async def _fetch_operator_catalog_html(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """单次解析 PRTS「干员一览」，同时产出精确公开招募池与全干员名录（供公招计算/模拟寻访/每日运势复用）。"""
+        resp = await self._api({"action": "parse", "page": "干员一览", "prop": "text"})
+        html_text = str(resp.get("parse", {}).get("text", {}).get("*") or resp.get("parse", {}).get("text") or "")
+        if not html_text:
+            return [], []
+
+        recruit_pool: list[dict[str, Any]] = []
+        roster: list[dict[str, Any]] = []
+        # 剔除仅活动/联动赠送而非公招 1★ 机械的干员（如 U-Official、泰拉大陆调查团）
+        for m in re.finditer(r"<div\s+([^>]*data-zh=[^>]*)>", html_text):
+            attrs = m.group(1)
+            zh_m = re.search(r'data-zh="([^"]+)"', attrs)
+            rar_m = re.search(r'data-rarity="(\d+)"', attrs)
+            prof_m = re.search(r'data-profession="([^"]+)"', attrs)
+            pos_m = re.search(r'data-position="([^"]+)"', attrs)
+            tag_m = re.search(r'data-tag="([^"]*)"', attrs)
+            om = re.search(r'data-obtain-method="([^"]*)"', attrs)
+            if not (zh_m and rar_m):
+                continue
+            op_name = zh_m.group(1).strip()
+            rarity = int(rar_m.group(1)) + 1
+            prof = prof_m.group(1).strip() if prof_m else ""
+            obtain = om.group(1) if om else ""
+            roster.append({
+                "name": op_name,
+                "rarity": rarity,
+                "profession": prof,
+                "headhunt": ("标准寻访" in obtain) or ("中坚寻访" in obtain) or ("干员寻访" in obtain),
+                "limited": "限定寻访" in obtain,
+            })
+
+            if "公开招募" not in obtain:
+                continue
+            raw_tag_list = [t.strip() for t in (tag_m.group(1).split() if tag_m else []) if t.strip()]
+            tags: set[str] = set(raw_tag_list)
+            if prof:
+                tags.add(prof + "干员")
+            if pos_m and pos_m.group(1).strip():
+                tags.add(pos_m.group(1).strip())
+            if rarity == 6:
+                tags.add("高级资深干员")
+            elif rarity == 5:
+                tags.add("资深干员")
+            elif rarity == 2:
+                tags.add("新手")
+            elif rarity == 1:
+                # 1★ 公招干员仅在具备支援机械定位时加入（防联动 1★ 混入，且不挂「新手」标签）
+                tags.discard("新手")
+                tags.add("支援机械")
+            recruit_pool.append({"name": op_name, "rarity": rarity, "tags": sorted(tags)})
+
+        if recruit_pool:
+            await asyncio.to_thread(
+                self.store.put_page, "__prts_recruit_pool_v2__", json.dumps(recruit_pool, ensure_ascii=False), False
+            )
+        if roster:
+            await asyncio.to_thread(
+                self.store.put_page, "__prts_operator_roster_v1__", json.dumps(roster, ensure_ascii=False), False
+            )
+        return recruit_pool, roster
+
     async def _get_recruit_pool(self) -> list[dict[str, Any]]:
         """按需从 PRTS 干员一览拉取最新公开招募干员池并缓存 7 天（仅约 15 KB JSON）。"""
-        cache_title = "__prts_recruit_pool_v1__"
+        cache_title = "__prts_recruit_pool_v2__"
         cached = await asyncio.to_thread(self.store.get_page, cache_title, self.page_ttl_seconds)
         if cached:
             try:
@@ -1916,87 +2145,77 @@ class PRTSClient:
                     return data
             except Exception:
                 pass
-
-        resp = await self._api({"action": "parse", "page": "干员一览", "prop": "text"})
-        html_text = str(resp.get("parse", {}).get("text", {}).get("*") or resp.get("parse", {}).get("text") or "")
-        if not html_text:
-            return []
-
-        pool: list[dict[str, Any]] = []
-        # 每个干员是一个带 data-zh / data-profession / data-rarity / data-position / data-tag / data-obtain-method 的 div
-        for m in re.finditer(r"<div\s+([^>]*data-zh=[^>]*)>", html_text):
-            attrs = m.group(1)
-            om = re.search(r'data-obtain-method="([^"]*)"', attrs)
-            if not om or "公开招募" not in om.group(1):
-                continue
-            zh_m = re.search(r'data-zh="([^"]+)"', attrs)
-            rar_m = re.search(r'data-rarity="(\d+)"', attrs)
-            prof_m = re.search(r'data-profession="([^"]+)"', attrs)
-            pos_m = re.search(r'data-position="([^"]+)"', attrs)
-            tag_m = re.search(r'data-tag="([^"]*)"', attrs)
-            if not (zh_m and rar_m):
-                continue
-            rarity = int(rar_m.group(1)) + 1
-            tags: set[str] = set()
-            if prof_m:
-                tags.add(prof_m.group(1).strip() + "干员")
-            if pos_m:
-                tags.add(pos_m.group(1).strip())
-            if tag_m:
-                for t in tag_m.group(1).split():
-                    t = t.strip()
-                    if t:
-                        tags.add(t)
-            if rarity == 6:
-                tags.add("高级资深干员")
-            elif rarity == 5:
-                tags.add("资深干员")
-            elif rarity == 1:
-                tags.add("支援机械")
-            pool.append({"name": zh_m.group(1).strip(), "rarity": rarity, "tags": sorted(tags)})
-
-        if pool:
-            await asyncio.to_thread(self.store.put_page, cache_title, json.dumps(pool, ensure_ascii=False), False)
+        pool, _ = await self._fetch_operator_catalog_html()
         return pool
 
+    async def get_operator_roster(self) -> list[dict[str, Any]]:
+        """获取 PRTS 全干员名录缓存（用于模拟寻访卡池与每日幸运干员，与公招池共享一次拉取）。"""
+        cache_title = "__prts_operator_roster_v1__"
+        cached = await asyncio.to_thread(self.store.get_page, cache_title, self.page_ttl_seconds)
+        if cached:
+            try:
+                data = json.loads(cached[0])
+                if isinstance(data, list) and data:
+                    return data
+            except Exception:
+                pass
+        _, roster = await self._fetch_operator_catalog_html()
+        return roster
+
     async def calculate_recruit_struct(self, raw_tags: list[str]) -> dict[str, Any]:
-        """毫秒级公开招募保底组合计算器（结构化返回，供卡片图渲染与纯文本降级共用）。"""
+        """毫秒级公开招募保底组合计算器（支持口语纠错、互斥星级过滤、1★ 小车准确权值与冗余超集去重）。"""
         from itertools import combinations
 
-        tag_alias = {
-            "高资": "高级资深干员", "高级资深": "高级资深干员",
-            "资深": "资深干员",
-            "机械": "支援机械", "小车": "支援机械",
-            "高台": "远程位", "远程": "远程位",
-            "地面": "近战位", "近战": "近战位",
-            "狙击": "狙击干员", "术师": "术师干员", "近卫": "近卫干员",
-            "先锋": "先锋干员", "重装": "重装干员", "医疗": "医疗干员",
-            "辅助": "辅助干员", "特种": "特种干员",
-            "回费": "费用回复", "快活": "快速复活", "群攻": "群攻",
-            "防护": "防护", "生存": "生存", "治疗": "治疗", "支援": "支援",
-            "新手": "新手", "输出": "输出", "减速": "减速", "控场": "控场",
-            "削弱": "削弱", "爆发": "爆发", "召唤": "召唤", "位移": "位移",
-            "元素": "元素",
-        }
+        canonical_set = set(RECRUIT_CANONICAL_TAGS)
         norm_tags: list[str] = []
+        corrections: list[str] = []
+        unknown_tags: list[str] = []
         for t in raw_tags:
             s = str(t or "").strip()
             if not s:
                 continue
-            mapped = tag_alias.get(s, s)
+            low_s = s.lower()
+            mapped = RECRUIT_TAG_ALIAS.get(s) or RECRUIT_TAG_ALIAS.get(low_s) or s
+            if mapped not in canonical_set:
+                # 兜底：若用户贴了一串粘连中文，尝试按白名单切出词条
+                extracted = extract_recruit_tags_from_text(s)
+                if extracted:
+                    for ex in extracted:
+                        if ex not in norm_tags:
+                            norm_tags.append(ex)
+                    continue
+                if s not in unknown_tags:
+                    unknown_tags.append(s)
+                continue
+            if mapped != s:
+                corrections.append(f"{s}→{mapped}")
             if mapped not in norm_tags:
                 norm_tags.append(mapped)
+
         if not norm_tags:
-            return {"ok": False, "tags": [], "combos": [], "error": "请提供公招词条，例：/公招 资深 狙击 削弱 爆发 生存"}
+            unk_tip = f"（未识别词条：{'、'.join(unknown_tags[:4])}）" if unknown_tags else ""
+            return {
+                "ok": False,
+                "tags": [],
+                "combos": [],
+                "corrections": corrections,
+                "unknown_tags": unknown_tags,
+                "error": f"请提供有效的公招词条{unk_tip}，例：/公招 资深 狙击 削弱 爆发 生存",
+            }
         norm_tags = norm_tags[:6]
 
         pool = await self._get_recruit_pool()
         if not pool:
             return {"ok": False, "tags": norm_tags, "combos": [], "error": "暂未能拉取 PRTS 公招池数据，请稍后再试。"}
 
-        combos: list[dict[str, Any]] = []
+        # 互斥稀有度标签集合（同组中不会同时满足两项稀有度限定）
+        exclusive_rarity = {"高级资深干员", "资深干员", "新手", "支援机械"}
+
+        raw_combos: list[dict[str, Any]] = []
         for r in range(1, min(4, len(norm_tags)) + 1):
             for comb in combinations(norm_tags, r):
+                if len(exclusive_rarity.intersection(comb)) > 1:
+                    continue
                 has_top = "高级资深干员" in comb
                 matched = [
                     op for op in pool
@@ -2004,20 +2223,24 @@ class PRTSClient:
                 ]
                 if not matched:
                     continue
-                # 1★ 支援机械在 9 小时招募会被排除，除非带「支援机械」词条或全池仅 1★
+                # 1★ 支援机械在 9:00 招募会被排除，仅在包含「支援机械」词条或全池仅 1★ 时作为小车组合输出
                 non_1 = [op["rarity"] for op in matched if op["rarity"] >= 2]
                 is_robot = "支援机械" in comb or not non_1
                 if is_robot:
+                    eff_ops = [o for o in matched if o["rarity"] == 1] if "支援机械" in comb else matched
+                    if not eff_ops:
+                        continue
                     min_r = 1
-                    score = 10
+                    # 45 分排在 5★(50) 与 4★(40) 之间，与 cards.py 小车高亮规则严格对齐，绝不被 4★ 挤掉
+                    score = 45
                 else:
                     min_r = min(non_1)
                     score = min_r * 10
+                    eff_ops = [o for o in matched if o["rarity"] >= 2]
+
                 if min_r >= 4 or is_robot:
-                    # 9:00 高星招募不会出 1★ 小车；非支援机械组合自动排除 1★ 避免误混
-                    eff_ops = matched if is_robot else [o for o in matched if o["rarity"] >= 2]
                     matched_sorted = sorted(eff_ops, key=lambda x: (-x["rarity"], x["name"]))
-                    combos.append({
+                    raw_combos.append({
                         "tags": list(comb),
                         "min_rarity": min_r,
                         "is_robot": is_robot,
@@ -2025,17 +2248,43 @@ class PRTSClient:
                         "operators": [{"name": o["name"], "rarity": o["rarity"]} for o in matched_sorted],
                     })
 
-        if not combos:
+        if not raw_combos:
             return {
                 "ok": False,
                 "tags": norm_tags,
                 "combos": [],
+                "corrections": corrections,
+                "unknown_tags": unknown_tags,
                 "error": f"词条「{' / '.join(norm_tags)}」未找到必出 4★ 及以上或支援机械的保底组合（可按需刷新）。",
             }
 
+        # 冗余超集去重：若较长组合的干员名单与已存在的更短子集完全一致，只保留更短更清爽的词条组合
+        raw_combos.sort(key=lambda x: (len(x["tags"]), -x["score"], len(x["operators"])))
+        kept: list[dict[str, Any]] = []
+        for cand in raw_combos:
+            c_tags = set(cand["tags"])
+            c_sig = (cand["is_robot"], cand["min_rarity"], frozenset(o["name"] for o in cand["operators"]))
+            redundant = False
+            for prev in kept:
+                p_tags = set(prev["tags"])
+                if len(p_tags) < len(c_tags) and p_tags.issubset(c_tags):
+                    p_sig = (prev["is_robot"], prev["min_rarity"], frozenset(o["name"] for o in prev["operators"]))
+                    if p_sig == c_sig:
+                        redundant = True
+                        break
+            if not redundant:
+                kept.append(cand)
+
         # 同保底星级下，优先把人数更少、更精准的狙击组合排在前面
-        combos.sort(key=lambda x: (-x["score"], len(x["operators"]), len(x["tags"])))
-        return {"ok": True, "tags": norm_tags, "combos": combos[:12], "error": ""}
+        kept.sort(key=lambda x: (-x["score"], len(x["operators"]), len(x["tags"])))
+        return {
+            "ok": True,
+            "tags": norm_tags,
+            "combos": kept[:12],
+            "corrections": corrections,
+            "unknown_tags": unknown_tags,
+            "error": "",
+        }
 
     @staticmethod
     def format_recruit_text(data: dict[str, Any]) -> str:
@@ -2045,8 +2294,10 @@ class PRTSClient:
         norm_tags = data.get("tags") or []
         combos = data.get("combos") or []
         lines = [f"【公开招募保底组合】（{' / '.join(norm_tags)}）"]
+        if data.get("unknown_tags"):
+            lines.append(f"（已忽略未识别词条：{'、'.join(data['unknown_tags'][:4])}）")
         for c in combos[:8]:
-            badge = "★1 支援机械" if c.get("is_robot") else f"保底{c['min_rarity']}★"
+            badge = "★1 支援机械(3:50)" if c.get("is_robot") else f"保底{c['min_rarity']}★"
             ops = c.get("operators") or []
             op_names = "、".join(f"{o['name']}({o['rarity']}★)" for o in ops[:6])
             if len(ops) > 6:
@@ -2072,20 +2323,34 @@ class PRTSClient:
         wikitext = ""
         title = ""
 
-        # 优先尝试敌人黑话词典（如 大爹/红刀哥/黑蛇/内卫/蒸汽骑士/大特/老登/高速公鹿），再尝试通用解析与「xxx(敌方)」
+        # 优先尝试敌人黑话词典（如 大爹/红刀哥/黑蛇/内卫/蒸汽骑士/大特/老登/高速公鹿/朔），
+        # 再尝试通用解析、中文双引号形态（「“望”」「“岁”」）与「xxx(敌方)」
         cand_titles: list[str] = []
+
+        def _add_cand(name_s: str) -> None:
+            s = str(name_s or "").strip()
+            if s and s not in cand_titles:
+                cand_titles.append(s)
+
         enemy_alias = self.matcher.resolve_enemy_alias(q)
         if enemy_alias and enemy_alias[0]:
-            cand_titles.append(enemy_alias[0])
+            _add_cand(enemy_alias[0])
+        _add_cand(q)
+        if not (q.startswith("“") and q.endswith("”")):
+            _add_cand(f"“{q}”")
         resolved = await self.resolve_title(q)
-        if resolved and resolved not in cand_titles:
-            cand_titles.append(resolved)
-        if not q.endswith("(敌方)") and f"{q}(敌方)" not in cand_titles:
-            cand_titles.append(f"{q}(敌方)")
-        if resolved and not resolved.endswith("(敌方)") and f"{resolved}(敌方)" not in cand_titles:
-            cand_titles.append(f"{resolved}(敌方)")
+        if resolved:
+            _add_cand(resolved)
+            if not (resolved.startswith("“") and resolved.endswith("”")):
+                _add_cand(f"“{resolved}”")
+        if not q.endswith("(敌方)"):
+            _add_cand(f"{q}(敌方)")
+        if resolved and not resolved.endswith("(敌方)"):
+            _add_cand(f"{resolved}(敌方)")
 
+        tried_titles: set[str] = set()
         for ct in cand_titles:
+            tried_titles.add(ct)
             fetched = await self.fetch_wikitext(ct)
             if not fetched:
                 continue
@@ -2103,12 +2368,31 @@ class PRTSClient:
                     break
 
         if not wikitext:
-            # 模糊搜索带“敌方/领袖”兜底
+            # 兜底 1：PRTS opensearch 前缀补全（如查「朔」→「朔壳」，自动跳过 /spine 等子页）
+            os_res = await self._api({"action": "opensearch", "search": q, "limit": 8})
+            os_titles = os_res[1] if isinstance(os_res, list) and len(os_res) > 1 and isinstance(os_res[1], list) else []
+            checked_os = 0
+            for ht_raw in os_titles:
+                ht = str(ht_raw or "").strip()
+                if not ht or "/" in ht or ht in tried_titles:
+                    continue
+                tried_titles.add(ht)
+                checked_os += 1
+                fetched = await self.fetch_wikitext(ht)
+                if fetched and "敌人信息/" in fetched[0]:
+                    title, wikitext = ht, fetched[0]
+                    break
+                if checked_os >= 4:
+                    break
+
+        if not wikitext:
+            # 兜底 2：模糊搜索带“敌人信息”
             sr = await self._api({"action": "query", "list": "search", "srsearch": f"{q} 敌人信息", "srlimit": 5})
             for hit in sr.get("query", {}).get("search", []):
                 ht = str(hit.get("title") or "").strip()
-                if not ht:
+                if not ht or ht in tried_titles:
                     continue
+                tried_titles.add(ht)
                 fetched = await self.fetch_wikitext(ht)
                 if fetched and "敌人信息/" in fetched[0]:
                     title, wikitext = ht, fetched[0]
@@ -2122,16 +2406,30 @@ class PRTSClient:
         level_tpls = extract_templates(wikitext, {"敌人信息/levelcontent"})
         levels = [parse_template_params(inner) for _, inner in level_tpls]
 
-        # 按 detail 选择级别（PRTS 为 0 起：级别0、级别1...；若用户输入超出最高档则自动取最高档，避免静默回退到级别0）
+        # 按 detail 选择级别（支持数字、中文数字以及「满级/最高/突袭/终极」等自然级别词）
         lv_idx = 0
-        lv_m = re.search(r"(\d+)", str(detail or ""))
-        if lv_m and levels:
-            want_lv = int(lv_m.group(1))
-            if want_lv >= len(levels):
+        detail_s = str(detail or "").strip().lower()
+        if levels:
+            if any(k in detail_s for k in ("满级", "最高", "终极", "最终", "突袭", "困难", "max", "top")):
                 lv_idx = len(levels) - 1
-            elif want_lv >= 0:
-                lv_idx = want_lv
-        lv = levels[lv_idx] if levels else {}
+            else:
+                lv_m = re.search(r"(\d+)", detail_s)
+                if lv_m:
+                    want_lv = int(lv_m.group(1))
+                    lv_idx = len(levels) - 1 if want_lv >= len(levels) else max(0, want_lv)
+                else:
+                    cn_lv = {"零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5}
+                    for ch, num in cn_lv.items():
+                        if f"{ch}级" in detail_s or f"级别{ch}" in detail_s or detail_s == ch:
+                            lv_idx = min(len(levels) - 1, num)
+                            break
+
+        # 逐级链式继承：PRTS 级别 1/2/3 只写相对上一级变化的字段，必须从 Lv.0 逐级覆写至目标级别
+        lv: dict[str, str] = {}
+        for step_lv in levels[: lv_idx + 1]:
+            for k, v in step_lv.items():
+                if str(v or "").strip():
+                    lv[k] = v
 
         name = clean_wiki_text(common.get("名称") or lv.get("名称") or title).strip()
         rank = clean_wiki_text(common.get("地位级别") or lv.get("地位") or "普通").strip()
@@ -2141,7 +2439,18 @@ class PRTSClient:
             ("恐惧抗性", "恐惧"), ("麻痹抗性", "麻痹"), ("诱导抗性", "诱导"),
             ("传送抗性", "传送"), ("缚地抗性", "缚地"),
         )
-        immunities = [label for key, label in resist_map if str(lv.get(key) or "").strip() in ("有", "1", "true", "免疫")]
+        known_resist_keys = {k for k, _ in resist_map} | {"法术抗性", "元素抗性", "物理抗性"}
+        immunities = [
+            label for key, label in resist_map
+            if str(lv.get(key) or "").strip().lower() in ("有", "1", "true", "免疫")
+        ]
+        # 动态发现 PRTS 新增的异常状态抗性字段
+        for k, v in lv.items():
+            if k.endswith("抗性") and k not in known_resist_keys:
+                if str(v or "").strip().lower() in ("有", "1", "true", "免疫"):
+                    lbl = k[:-2].strip()
+                    if lbl and lbl not in immunities:
+                        immunities.append(lbl)
 
         skills: list[dict[str, str]] = []
         for i in range(0, 10):
@@ -2200,6 +2509,9 @@ class PRTSClient:
             f"属性：生命 {st.get('hp','-')} | 攻击 {st.get('atk','-')} | 防御 {st.get('def','-')} | 法抗 {st.get('res','-')} | 攻速间隔 {st.get('interval','-')}s | 移速 {st.get('speed','-')} | 重量 {st.get('weight','-')}",
             "控制免疫：" + ("、".join(en["immunities"]) if en.get("immunities") else "无常规异常免疫"),
         ]
+        if en.get("talent"):
+            tl = en["talent"]
+            lines.append("核心天赋：\n" + (tl[:360] + "…" if len(tl) > 360 else tl))
         if en.get("ability"):
             ab = en["ability"]
             lines.append("核心机制：\n" + (ab[:420] + "…" if len(ab) > 420 else ab))

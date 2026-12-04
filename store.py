@@ -65,8 +65,48 @@ class WikiCacheStore:
                     files_json TEXT NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS kv_store (
+                    k TEXT PRIMARY KEY,
+                    v TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
+
+    def get_kv(self, key: str, ttl_seconds: float = 0.0) -> Optional[str]:
+        """读取持久化 KV（ttl_seconds <= 0 表示永不过期，例如抽卡保底水位）。"""
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT v, updated_at FROM kv_store WHERE k = ?",
+                (key,),
+            ).fetchone()
+        if not row:
+            return None
+        val, updated_at = row
+        if ttl_seconds > 0 and (now - float(updated_at)) > ttl_seconds:
+            return None
+        return str(val)
+
+    def put_kv(self, key: str, value: str) -> None:
+        """写入或刷新持久化 KV。"""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_store(k, v, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(k) DO UPDATE SET
+                    v = excluded.v,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, time.time()),
+            )
+
+    def delete_kv_prefix(self, prefix: str) -> int:
+        """按前缀清理临时 KV 缓存（不误删用户水位等持久数据）。"""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM kv_store WHERE k LIKE ?", (f"{prefix}%",))
+            return int(cur.rowcount or 0)
 
     def get_page(self, title: str, ttl_seconds: float) -> Optional[tuple[str, bool]]:
         """读取未过期的页面 Wikitext 缓存，命中返回 (wikitext, is_operator)。"""
@@ -241,6 +281,46 @@ class WikiCacheStore:
                 self._evict_images_locked(conn)
         return file_path
 
+    def put_image_bytes_many(self, items: list[tuple[str, bytes, str, str]]) -> int:
+        """批量保存图片字节到本地磁盘：单次加锁、单次 SQLite 事务与单次 LRU 淘汰，大幅降低冷缓存出图延迟。"""
+        if not items:
+            return 0
+        now = time.time()
+        tid = threading.get_ident()
+        rows: list[tuple[str, str, int, str, float]] = []
+        with self._lock:
+            for cache_key, data, source_url, ext in items:
+                if not cache_key or not data:
+                    continue
+                safe_ext = ext if ext.startswith(".") else f".{ext}"
+                digest = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:24]
+                file_name = f"{digest}{safe_ext}"
+                file_path = self.image_dir / file_name
+                tmp_path = self.image_dir / f"{file_name}.{tid}.tmp"
+                try:
+                    tmp_path.write_bytes(data)
+                    tmp_path.replace(file_path)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    continue
+                rows.append((cache_key, file_name, len(data), source_url, now))
+            if rows:
+                with self._connect() as conn:
+                    conn.executemany(
+                        """
+                        INSERT INTO images(cache_key, file_name, size_bytes, source_url, last_used_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(cache_key) DO UPDATE SET
+                            file_name = excluded.file_name,
+                            size_bytes = excluded.size_bytes,
+                            source_url = excluded.source_url,
+                            last_used_at = excluded.last_used_at
+                        """,
+                        rows,
+                    )
+                    self._evict_images_locked(conn)
+        return len(rows)
+
     def _evict_images_locked(self, conn: sqlite3.Connection) -> None:
         """按 LRU 淘汰最久未使用的立绘缓存，防止磁盘膨胀。"""
         total_row = conn.execute("SELECT COALESCE(SUM(size_bytes), 0) FROM images").fetchone()
@@ -270,6 +350,7 @@ class WikiCacheStore:
             conn.executescript(
                 "DELETE FROM pages; DELETE FROM redirects; DELETE FROM images; DELETE FROM image_lists;"
             )
+            conn.execute("DELETE FROM kv_store WHERE k LIKE 'drops:%' OR k LIKE 'cache:%'")
             # 与 put_image_bytes 使用同一把锁，清理不会删掉新写入的图片。
             for fp in self.image_dir.glob("*"):
                 try:

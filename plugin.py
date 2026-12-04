@@ -1,18 +1,22 @@
-"""明日方舟wiki插件：轻量级《明日方舟》PRTS Wiki 知识、战术卡片与立绘插件。
+"""明日方舟wiki插件：轻量级《明日方舟》PRTS Wiki 知识、PRTS Night-Ops 黑曜战术卡片、材料刷取与互动插件。
 
 核心特性：
 1. 微秒级双档置信度语境感知（Hook 注入 Planner 尾部，不破坏前缀缓存、不污染记忆库）；
-2. 仅注册 2 个显式可见 Tool：ak_wiki_query（总览/技能/模组/材料/档案/Wiki）与 ak_send_illustration（立绘/皮肤直发）；
-3. 严守 PRTS MediaWiki API 礼仪与限流护栏，纯代码 MIT，按需本地 SQLite + LRU 缓存。
+2. 全套「PRTS Night-Ops」4K 去雾 2x 高清黑曜战术卡片（干员总览/技能专卡/模组/材料/总账/刷取效率/公招/敌人/活动卡池/对比/今日运势/模拟十连）；
+3. L1 真 LRU + L2 磁盘持久化渲染缓存 + Single-Flight 并发合并 + 12 并发静态 CDN + 超长图自适应轻量化编码 + 单事务批量落盘，冷热出图均极速响应；
+4. 严守 PRTS MediaWiki API 礼仪与限流护栏，纯代码 MIT，按需本地 SQLite + LRU 缓存。
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from collections import OrderedDict
+import hashlib
 import re
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from maibot_sdk import (
     Command,
@@ -26,14 +30,30 @@ from maibot_sdk.types import HookMode, HookOrder, ToolParameterInfo, ToolParamTy
 from pydantic import model_validator
 
 from .cards import (
+    CSS_HASH,
+    THEME_VERSION,
+    build_compare_card_html,
+    build_drop_rate_card_html,
     build_enemy_card_html,
     build_events_card_html,
+    build_fortune_card_html,
+    build_gacha_sim_card_html,
     build_help_card_html,
     build_lore_card_html,
     build_material_summary_card_html,
     build_operator_card_html,
     build_recruit_card_html,
     build_voice_card_html,
+)
+from .drops import DropRateEngine
+from .fun import (
+    build_compare_struct,
+    compute_daily_fortune,
+    format_compare_text,
+    format_daily_fortune_text,
+    format_gacha_sim_text,
+    get_gacha_stats,
+    simulate_gacha_ten,
 )
 from .matcher import (
     ArknightsContextMatcher,
@@ -64,7 +84,7 @@ class PluginSection(PluginConfigBase):
         description="是否启用明日方舟wiki插件",
         json_schema_extra={"label": "启用插件"},
     )
-    config_version: str = Field(default="0.3.2", description="配置版本")
+    config_version: str = Field(default="0.4.0", description="配置版本")
 
 
 _LIST_MODE_MAP = {
@@ -213,7 +233,7 @@ class PRTSSection(PluginConfigBase):
         json_schema_extra={"label": "API 地址"},
     )
     user_agent: str = Field(
-        default="MaiBot-ArknightsWiki/0.3.2 (+https://github.com/Allure-Gui/maibot-arknights-wiki)",
+        default="MaiBot-ArknightsWiki/0.4.0 (+https://github.com/Allure-Gui/maibot-arknights-wiki)",
         description="礼貌 User-Agent（遵循 MediaWiki API 规范）",
         json_schema_extra={"label": "User-Agent"},
     )
@@ -249,13 +269,13 @@ class RenderSection(PluginConfigBase):
 
     enable_cards: bool = Field(
         default=True,
-        description="开启后支持将干员材料、模组与面板渲染为 2x 高清黑曜石金箔风格卡片图",
+        description="开启后支持将干员材料、模组、面板、刷取效率、运势签与对比渲染为 2x 高清晴空晶格卡片图",
         json_schema_extra={"label": "启用高清卡片图"},
     )
     auto_card_in_chat: bool = Field(
         default=True,
-        description="群友聊天询问干员材料/模组时，自动附发一张高清材料/模组卡片图",
-        json_schema_extra={"label": "聊天自动发材料/模组卡"},
+        description="群友聊天询问干员材料/模组/刷取/敌人/活动时，自动附发一张高清卡片图",
+        json_schema_extra={"label": "聊天自动发战术卡片"},
     )
     card_scale: float = Field(
         default=2.0,
@@ -263,6 +283,11 @@ class RenderSection(PluginConfigBase):
         le=3.0,
         description="卡片图清晰度倍率（2.0 为 2x Retina 高清）",
         json_schema_extra={"label": "卡片清晰度倍率"},
+    )
+    enable_disk_png_cache: bool = Field(
+        default=True,
+        description="开启 L2 磁盘持久化渲染缓存：热门卡片重启后依然毫秒级秒出，免重复截图",
+        json_schema_extra={"label": "启用卡片磁盘加速缓存"},
     )
     stop_planner_after_image: bool = Field(
         default=True,
@@ -280,15 +305,15 @@ class ReminderSection(PluginConfigBase):
 
     enable_event_reminder: bool = Field(
         default=False,
-        description="开启后，在限时活动即将关闭时按设定时间（默认早上 9 点）自动推送到符合群聊黑/白名单的群聊",
+        description="开启后，在限时活动即将关闭时按设定时间（默认早上 9 点起）自动推送到符合群聊黑/白名单的群聊",
         json_schema_extra={"label": "开启活动到期提醒"},
     )
     reminder_hour: int = Field(
         default=9,
         ge=0,
         le=23,
-        description="每日检查并推送到期提醒的小时（北京时间 0~23，默认早上 9 点）",
-        json_schema_extra={"label": "每日提醒时间（点）"},
+        description="每日开始检查并推送到期提醒的小时（北京时间 0~23，默认早上 9 点；晚于该点启动也会自动补推不漏发）",
+        json_schema_extra={"label": "每日提醒起始时间（点）"},
     )
     remind_before_hours: int = Field(
         default=24,
@@ -301,6 +326,11 @@ class ReminderSection(PluginConfigBase):
         default=True,
         description="开启后，即将结束的限时寻访卡池也会一并提醒",
         json_schema_extra={"label": "同时提醒即将结束的卡池"},
+    )
+    use_persona_tone: bool = Field(
+        default=True,
+        description="开启后，活动到期提醒优先用麦麦自然口吻温馨播报（不可用时自动无缝回退标准播报模板）",
+        json_schema_extra={"label": "提醒使用自然人设口吻"},
     )
 
 
@@ -458,6 +488,30 @@ def _message_info(kwargs: dict[str, Any]) -> dict[str, Any]:
     return info if isinstance(info, dict) else {}
 
 
+def _norm_token(raw: Any) -> str:
+    """规范化用户/会话 ID 标识（忽略首尾空白与平台前缀差异，用于安全比对）。"""
+    s = str(raw or "").strip()
+    if ":" in s:
+        _, _, tail = s.partition(":")
+        s = tail.strip() or s
+    return s.casefold()
+
+
+def _message_user_name(kwargs: dict[str, Any]) -> str:
+    """提取用户昵称/群名片（用于运势签与模拟十连卡片上的博士称呼）。"""
+    for key in ("user_name", "sender_name", "nickname", "user_nickname"):
+        v = str(kwargs.get(key) or "").strip()
+        if v:
+            return v
+    uinfo = _message_info(kwargs).get("user_info")
+    if isinstance(uinfo, dict):
+        for key in ("user_cardname", "user_nickname", "nickname", "name"):
+            v = str(uinfo.get(key) or "").strip()
+            if v:
+                return v
+    return "博士"
+
+
 def _message_group_name(kwargs: dict[str, Any]) -> str:
     group = _message_info(kwargs).get("group_info")
     return str(group.get("group_name") or "").strip() if isinstance(group, dict) else ""
@@ -536,17 +590,21 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         self._store = None
         self._matcher: Optional[ArknightsContextMatcher] = None
         self._prts: Optional[PRTSClient] = None
+        self._drops: Optional[DropRateEngine] = None
         self._data_dir: Path = _resolve_data_dir()
         self._recent_hint_sessions: dict[str, float] = {}
         self._recent_cards: dict[tuple[str, str, str], float] = {}
-        # 已渲染卡片 PNG(base64) 缓存：(干员, 板块, 细分, 倍率) -> (时间戳, base64)，1 小时有效、最多 24 张
-        self._card_png: dict[tuple[str, str, str, float], tuple[float, str]] = {}
+        # L1 真 LRU 卡片 PNG(base64) 缓存：最多 64 张，命中自动 move_to_end 刷新顺序
+        self._card_png: OrderedDict[tuple[Any, ...], tuple[float, str]] = OrderedDict()
+        # Single-flight 并发渲染合并表：同卡并发请求只渲染一次
+        self._inflight_renders: dict[tuple[Any, ...], asyncio.Task[Optional[str]]] = {}
         # 帮助图内容固定：倍率 -> base64，进程内只截一次
         self._help_png: dict[float, str] = {}
         self._stream_meta_cache: dict[str, tuple[str, str, str, str]] = {}
         self._stream_meta_ts: float = 0.0
         self._no_image_platforms: set[str] = {"bot_console", "weixin", "wechat"}
         self._reminder_task: Any = None
+        self._prewarm_task: Any = None
 
     @property
     def cfg(self) -> ArknightsWikiConfig:
@@ -603,12 +661,73 @@ class ArknightsWikiPlugin(MaiBotPlugin):
             page_ttl_hours=cfg.cache.page_ttl_hours,
             thumb_width=cfg.prts.illustration_thumb_width,
         )
+        self._drops = DropRateEngine(
+            store=self._store,
+            user_agent=cfg.prts.user_agent,
+            timeout_seconds=max(12.0, cfg.prts.timeout_seconds),
+        )
 
     def _stop_reminder_task(self) -> None:
-        task = self._reminder_task
-        self._reminder_task = None
-        if task is not None and not task.done():
-            task.cancel()
+        for attr in ("_reminder_task", "_prewarm_task"):
+            task = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+
+    def _start_prewarm_task(self) -> None:
+        """启动后 6 秒静默预热帮助图，让首次 /方舟帮助 直接毫秒级命中，零额外网络请求。"""
+        if not (self.cfg.plugin.enabled and self.cfg.render.enable_cards):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            self._prewarm_task = loop.create_task(self._prewarm_background(), name="ak_card_prewarm")
+        except RuntimeError:
+            pass
+
+    async def _prewarm_background(self) -> None:
+        await asyncio.sleep(6.0)
+        if not self._is_enabled() or not self.cfg.render.enable_cards or not self.ctx:
+            return
+        scale = float(self.cfg.render.card_scale or 2.0)
+        if scale in self._help_png:
+            return
+        try:
+            async def _build() -> tuple[str, int, int, bool]:
+                h, w, vh = build_help_card_html()
+                return h, w, vh, True
+
+            b64 = await self._render_html_cached(
+                cache_key=("__help__", scale),
+                html_builder=_build,
+                ttl_seconds=86400.0,
+                disk_persist=True,
+                render_timeout_ms=10000,
+            )
+            if b64:
+                self._help_png[scale] = b64
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _get_all_streams_safe(self) -> list[dict[str, Any]]:
+        """统一兼容各版本 MaiBot SDK 的会话流拉取（先 platform='all_platforms' 再 'qq' 回退）。"""
+        try:
+            ctx = self.ctx
+        except RuntimeError:
+            ctx = None
+        chat = getattr(ctx, "chat", None) if ctx else None
+        if not chat or not hasattr(chat, "get_all_streams"):
+            return []
+        for plat in ("all_platforms", "qq"):
+            try:
+                res = await chat.get_all_streams(platform=plat)
+                rows = res if isinstance(res, list) else (res.get("streams") or [] if isinstance(res, dict) else [])
+                if rows:
+                    return [r for r in rows if isinstance(r, dict)]
+            except Exception:
+                continue
+        return []
 
     def _start_reminder_task_if_needed(self) -> None:
         import asyncio
@@ -667,8 +786,48 @@ class ArknightsWikiPlugin(MaiBotPlugin):
                     self.ctx.logger.warning(f"[明日方舟wiki插件] 活动到期提醒巡检异常: {_exc_text(exc)}")
             await asyncio.sleep(600)
 
+    async def _compose_reminder_text(
+        self,
+        todo_ev: list[dict[str, Any]],
+        todo_ga: list[dict[str, Any]],
+    ) -> str:
+        """生成活动/卡池到期提醒文案：支持可选自然人设口吻，失败自动无缝退回标准播报。"""
+        lines = ["【明日方舟 · 活动即将关闭提醒】"]
+        for e in todo_ev:
+            lines.append(f"• 活动「{e['name']}」{e['remain']}（{e['period']}）")
+        for g in todo_ga:
+            lines.append(f"• 卡池「{g['name']}」{g['remain']}（{g['period']}）")
+        lines.append("记得及时清理理智、搬空商店与领取奖励～")
+        fallback = "\n".join(lines)
+
+        if not self.cfg.reminder.use_persona_tone or not self.ctx:
+            return fallback
+        llm = getattr(self.ctx, "llm", None)
+        if not llm or not hasattr(llm, "generate"):
+            return fallback
+
+        facts = "\n".join(lines[1:-1])
+        prompt = (
+            "请你用亲切自然的群聊小助手口吻，把下面即将结束的《明日方舟》国服活动/卡池提醒改写成 2～4 句简洁温馨的提醒（总字数不超过 140 字）。"
+            "必须保留所有活动/卡池的准确名称和剩余时间，提醒博士清体力搬商店，不要编造未列出的内容：\n"
+            f"{facts}"
+        )
+        try:
+            res = await asyncio.wait_for(
+                llm.generate(prompt, temperature=0.5, max_tokens=180),
+                timeout=8.0,
+            )
+            if isinstance(res, dict) and res.get("success"):
+                out = str(res.get("response") or "").strip()
+                # 安全校验：确保核心活动名没有被模型吞掉
+                names = [x["name"] for x in (todo_ev + todo_ga) if x.get("name")]
+                if out and len(out) >= 16 and any(n[:4] in out for n in names):
+                    return out
+        except Exception:
+            pass
+        return fallback
+
     async def _check_and_push_event_reminders(self) -> None:
-        import asyncio
         import datetime
 
         if not self._is_enabled() or not self.cfg.reminder.enable_event_reminder or not self._prts or not self.ctx:
@@ -676,11 +835,8 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         tz_cn = datetime.timezone(datetime.timedelta(hours=8))
         now_dt = datetime.datetime.now(tz_cn)
         target_hour = int(self.cfg.reminder.reminder_hour)
-        if now_dt.hour != target_hour:
-            return
-
-        chat_cap = getattr(self.ctx, "chat", None)
-        if not chat_cap or not hasattr(chat_cap, "get_all_streams"):
+        # 改为 >= target_hour（配合每期每群持久化去重），即使晚于目标整点开机也会补推不漏发
+        if now_dt.hour < target_hour:
             return
 
         data = await self._prts.get_current_events_struct()
@@ -702,19 +858,18 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         if not closing_events and not closing_gachas:
             return
 
-        streams = await chat_cap.get_all_streams(all_platforms=True)
-        if not isinstance(streams, list) or not streams:
+        streams = await self._get_all_streams_safe()
+        if not streams:
             return
 
         sent_map = await asyncio.to_thread(self._load_reminder_sent)
         changed = False
+        msg_cache: dict[tuple[str, ...], str] = {}
 
         for s in streams:
-            if not isinstance(s, dict):
-                continue
-            sid = str(s.get("stream_id") or "").strip()
+            sid = str(s.get("stream_id") or s.get("session_id") or "").strip()
             gid = str(s.get("group_id") or "").strip()
-            gname = str(s.get("group_name") or "").strip()
+            gname = str(s.get("group_name") or s.get("name") or "").strip()
             plat = str(s.get("platform") or "").strip().lower()
             # 仅推送到群聊，且严格遵守群聊开关与黑/白名单
             if not sid or not gid:
@@ -733,13 +888,11 @@ class ArknightsWikiPlugin(MaiBotPlugin):
             if not todo_ev and not todo_ga:
                 continue
 
-            lines = ["【明日方舟 · 活动即将关闭提醒】"]
-            for e in todo_ev:
-                lines.append(f"• 活动「{e['name']}」{e['remain']}（{e['period']}）")
-            for g in todo_ga:
-                lines.append(f"• 卡池「{g['name']}」{g['remain']}（{g['period']}）")
-            lines.append("记得及时清理理智、搬空商店与领取奖励～")
-            msg = "\n".join(lines)
+            sig = tuple(sorted([f"e:{e['name']}" for e in todo_ev] + [f"g:{g['name']}" for g in todo_ga]))
+            msg = msg_cache.get(sig)
+            if not msg:
+                msg = await self._compose_reminder_text(todo_ev, todo_ga)
+                msg_cache[sig] = msg
 
             try:
                 ok_txt = _send_ok(await self.ctx.send.text(msg, stream_id=sid))
@@ -763,15 +916,15 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         self._build_services()
         if self._store and self._prts:
             try:
-                import asyncio
                 await asyncio.to_thread(self._store.cleanup_expired, self._prts.page_ttl_seconds)
             except Exception:
                 pass
         self._start_reminder_task_if_needed()
+        self._start_prewarm_task()
         if self.ctx:
             cache_path = self._store.data_dir if self._store else _resolve_data_dir()
             self.ctx.logger.info(
-                f"[明日方舟wiki插件] 已就绪（PRTS={self.cfg.prts.api_url}，缓存目录={cache_path}）"
+                f"[明日方舟wiki插件] 已就绪 v0.4.0（PRTS={self.cfg.prts.api_url}，缓存目录={cache_path}）"
             )
         return True
 
@@ -781,8 +934,13 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         self._stop_reminder_task()
         if self._prts:
             await self._prts.close()
+        if self._drops:
+            await self._drops.close()
+        self._card_png.clear()
+        self._help_png.clear()
         self._build_services()
         self._start_reminder_task_if_needed()
+        self._start_prewarm_task()
         if self.ctx:
             self.ctx.logger.info("[明日方舟wiki插件] 配置已热更新并重建客户端")
 
@@ -790,6 +948,8 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         self._stop_reminder_task()
         if self._prts:
             await self._prts.close()
+        if self._drops:
+            await self._drops.close()
 
     def _is_enabled(self) -> bool:
         return bool(self.cfg.plugin.enabled and self._matcher and self._prts)
@@ -825,31 +985,20 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         # 旧逻辑把新鲜度判断挂在「命中」分支上，导致适配器没上报的 stream 每条消息都要全量拉一次流列表。
         if (now - self._stream_meta_ts) < 60.0:
             return self._stream_meta_cache.get(sid, ("", "", "", ""))
-        try:
-            ctx = self.ctx
-        except RuntimeError:
-            ctx = None
-        chat = getattr(ctx, "chat", None) if ctx else None
-        if chat and hasattr(chat, "get_all_streams"):
-            try:
-                streams = await chat.get_all_streams(platform="all_platforms")
-                if isinstance(streams, list):
-                    fresh: dict[str, tuple[str, str, str, str]] = {}
-                    for st in streams:
-                        if not isinstance(st, dict):
-                            continue
-                        k = str(st.get("stream_id") or st.get("session_id") or "").strip()
-                        if not k:
-                            continue
-                        plat = str(st.get("platform") or "").strip().lower()
-                        gid = str(st.get("group_id") or "").strip()
-                        uid = str(st.get("user_id") or "").strip()
-                        gname = str(st.get("group_name") or st.get("name") or "").strip()
-                        fresh[k] = (plat, gid, uid, gname)
-                    if fresh:
-                        self._stream_meta_cache = fresh
-            except Exception:
-                pass
+        streams = await self._get_all_streams_safe()
+        if streams:
+            fresh: dict[str, tuple[str, str, str, str]] = {}
+            for st in streams:
+                k = str(st.get("stream_id") or st.get("session_id") or "").strip()
+                if not k:
+                    continue
+                plat = str(st.get("platform") or "").strip().lower()
+                gid = str(st.get("group_id") or "").strip()
+                uid = str(st.get("user_id") or "").strip()
+                gname = str(st.get("group_name") or st.get("name") or "").strip()
+                fresh[k] = (plat, gid, uid, gname)
+            if fresh:
+                self._stream_meta_cache = fresh
         # 无论成功、空结果还是异常都记时间戳：否则宿主返回空列表/一直报错时，每条消息都会重试一次全量拉取
         self._stream_meta_ts = now
         return self._stream_meta_cache.get(sid, ("", "", "", ""))
@@ -1018,8 +1167,151 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         return {"action": "continue"}
 
     # ============================================================
-    # 高清罗德岛战术卡片渲染与发送（2x Retina，15 秒防重防刷屏）
+    # 高清 PRTS Night-Ops 卡片统一极速渲染引擎（L1 真 LRU + L2 磁盘持久化缓存 + Single-Flight + 超长图智能加速）
     # ============================================================
+
+    @staticmethod
+    def _optimize_heavy_card_image(raw_bytes: bytes, threshold_bytes: int = 1_800_000) -> tuple[bytes, str]:
+        """对超重长图（如 >1.8MB 的公招/长档案卡）转为 4:4:4 高画质 JPEG，大幅缩短群聊发图上传耗时；常规卡片保持原汁原味无损 PNG。"""
+        if len(raw_bytes) <= threshold_bytes:
+            return raw_bytes, ".png"
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(raw_bytes)) as im:
+                if im.mode in ("RGBA", "LA") or "transparency" in im.info:
+                    rgba = im.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (8, 10, 15))
+                    bg.paste(rgba, mask=rgba.getchannel("A"))
+                    rgb = bg
+                else:
+                    rgb = im.convert("RGB")
+                buf = BytesIO()
+                rgb.save(buf, format="JPEG", quality=92, optimize=True, subsampling=0)
+                compressed = buf.getvalue()
+                if compressed and len(compressed) < int(len(raw_bytes) * 0.7):
+                    return compressed, ".jpg"
+        except Exception:
+            pass
+        return raw_bytes, ".png"
+
+    @staticmethod
+    def _disk_png_key(cache_key: tuple[Any, ...]) -> str:
+        raw = "|".join(str(x) for x in cache_key)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        return f"card_png:{THEME_VERSION}:{CSS_HASH}:{digest}"
+
+    async def _render_html_cached(
+        self,
+        *,
+        cache_key: Optional[tuple[Any, ...]],
+        html_builder: Callable[[], Awaitable[tuple[str, int, int, bool]]],
+        ttl_seconds: float = 3600.0,
+        disk_persist: bool = True,
+        min_height: int = 340,
+        render_timeout_ms: int = 15000,
+    ) -> Optional[str]:
+        """统一极速卡片渲染器：L1 内存真 LRU -> L2 磁盘持久化 PNG -> Single-Flight 合并渲染。"""
+        render = getattr(self.ctx, "render", None) if self.ctx else None
+        if render is None:
+            return None
+
+        now = time.time()
+        scale = float(self.cfg.render.card_scale or 2.0)
+
+        # 1) L1 内存真 LRU（命中刷新顺序，< 0.1ms）
+        if cache_key is not None:
+            hit = self._card_png.get(cache_key)
+            if hit and (now - hit[0]) < ttl_seconds:
+                self._card_png.move_to_end(cache_key)
+                return hit[1]
+
+            # 2) L2 磁盘持久化 PNG 缓存（跨重启毫秒级秒出，免重复 Chromium 截图）
+            if disk_persist and self.cfg.render.enable_disk_png_cache and self._store is not None:
+                dkey = self._disk_png_key(cache_key)
+                disk_hit = await asyncio.to_thread(self._store.get_image, dkey)
+                if disk_hit and disk_hit[0]:
+                    ts_str = disk_hit[1]
+                    try:
+                        saved_ts = float(ts_str)
+                    except (TypeError, ValueError):
+                        saved_ts = 0.0
+                    # 磁盘缓存有效期最高 12 小时（若业务 TTL 更短如活动卡 15 分钟则遵循更短值）
+                    disk_ttl = min(43200.0, max(ttl_seconds, 1800.0)) if ttl_seconds >= 1800.0 else ttl_seconds
+                    if saved_ts <= 0 or (now - saved_ts) < disk_ttl:
+                        b64 = base64.b64encode(disk_hit[0]).decode("ascii")
+                        self._card_png[cache_key] = (now, b64)
+                        self._card_png.move_to_end(cache_key)
+                        while len(self._card_png) > 64:
+                            self._card_png.popitem(last=False)
+                        return b64
+
+            # 3) Single-Flight 并发合并：同卡并发请求共享一次渲染任务
+            existing = self._inflight_renders.get(cache_key)
+            if existing is not None and not existing.done():
+                return await asyncio.shield(existing)
+
+        async def _do_render() -> Optional[str]:
+            html_str, vp_w, vp_h, complete = await html_builder()
+            res = await render.html2png(
+                html_str,
+                selector=".card",
+                viewport={"width": vp_w + 40, "height": max(min_height, vp_h)},
+                device_scale_factor=scale,
+                omit_background=True,
+                wait_until="domcontentloaded",
+                allow_network=False,
+                render_timeout_ms=render_timeout_ms,
+            )
+            b64_out = res.get("image_base64") if isinstance(res, dict) else None
+            if not b64_out:
+                return None
+            b64_str = str(b64_out)
+            raw_img: Optional[bytes] = None
+            img_ext = ".png"
+            try:
+                decoded = base64.b64decode(b64_str)
+                if decoded:
+                    raw_img, img_ext = await asyncio.to_thread(self._optimize_heavy_card_image, decoded)
+                    if img_ext != ".png":
+                        b64_str = base64.b64encode(raw_img).decode("ascii")
+            except Exception:
+                raw_img = None
+            if cache_key is not None and complete:
+                t_now = time.time()
+                self._card_png[cache_key] = (t_now, b64_str)
+                self._card_png.move_to_end(cache_key)
+                while len(self._card_png) > 64:
+                    self._card_png.popitem(last=False)
+                if disk_persist and self.cfg.render.enable_disk_png_cache and self._store is not None:
+                    try:
+                        if raw_img:
+                            dkey = self._disk_png_key(cache_key)
+                            await asyncio.to_thread(
+                                self._store.put_image_bytes, dkey, raw_img, str(t_now), img_ext
+                            )
+                    except Exception:
+                        pass
+            return b64_str
+
+        if cache_key is None:
+            return await _do_render()
+
+        task = asyncio.create_task(_do_render())
+        self._inflight_renders[cache_key] = task
+
+        def _cleanup_render(done_task: asyncio.Task[Optional[str]]) -> None:
+            if self._inflight_renders.get(cache_key) is done_task:
+                self._inflight_renders.pop(cache_key, None)
+            if not done_task.cancelled():
+                try:
+                    done_task.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_cleanup_render)
+        return await asyncio.shield(task)
 
     async def _render_and_send_card(
         self,
@@ -1031,13 +1323,12 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         dedup_seconds: float = 15.0,
         platform: str = "",
     ) -> tuple[bool, str]:
-        """将干员材料/模组/总览/技能渲染为 2x 高清黑曜石金箔风格卡片并直发，返回 (是否发图成功, 干员标准名)。"""
+        """将干员材料/模组/总览/技能渲染为 2x 高清 Night-Ops 黑曜战术卡片并直发，返回 (是否发图成功, 干员标准名)。"""
         if not self.cfg.render.enable_cards or not self._prts or not self.ctx or not stream_id:
             return False, ""
         if self._platform_no_image(platform):
             return False, ""
-        render = getattr(self.ctx, "render", None)
-        if render is None:
+        if getattr(self.ctx, "render", None) is None:
             return False, ""
 
         sec = (section or "overview").strip().lower()
@@ -1051,7 +1342,6 @@ class ArknightsWikiPlugin(MaiBotPlugin):
                 return False, ""
             op_name = op["name"]
 
-            # 同一会话短时间内避免重复发同类卡片。
             card_group = "materials_or_modules" if sec in ("modules", "materials") else "overview_or_skills"
             dedup_key = (stream_id, op_name, card_group)
             now = time.time()
@@ -1060,33 +1350,15 @@ class ArknightsWikiPlugin(MaiBotPlugin):
 
             scale = float(self.cfg.render.card_scale or 2.0)
             ckey = (op_name, sec, (detail or "").strip().lower(), scale)
-            hit = self._card_png.get(ckey)
-            if hit and now - hit[0] < 3600.0:
-                b64 = hit[1]
-            else:
-                html_str, vp_w, vp_h, complete = await build_operator_card_html(
-                    self._prts,
-                    op,
-                    section=sec,
-                    detail=detail,
-                )
-                res = await render.html2png(
-                    html_str,
-                    selector=".card",
-                    viewport={"width": vp_w + 40, "height": max(320, vp_h)},
-                    device_scale_factor=scale,
-                    omit_background=True,
-                    wait_until="domcontentloaded",
-                    allow_network=False,
-                    render_timeout_ms=15000,
-                )
-                b64 = res.get("image_base64") if isinstance(res, dict) else None
-                if not b64:
-                    return False, op_name
-                if complete:
-                    self._card_png[ckey] = (now, str(b64))
-                    while len(self._card_png) > 24:
-                        self._card_png.pop(next(iter(self._card_png)))
+            b64 = await self._render_html_cached(
+                cache_key=ckey,
+                html_builder=lambda: build_operator_card_html(self._prts, op, section=sec, detail=detail),
+                ttl_seconds=3600.0,
+                disk_persist=True,
+                min_height=320,
+            )
+            if not b64:
+                return False, op_name
             sent = await self.ctx.send.image(str(b64), stream_id=stream_id)
             if _send_ok(sent):
                 self._recent_cards[dedup_key] = now
@@ -1115,26 +1387,25 @@ class ArknightsWikiPlugin(MaiBotPlugin):
     async def _send_help_card_or_text(self, stream_id: str, platform: str = "") -> tuple[bool, str, int]:
         """优先发送轻量化总帮助 2x 渲染图，平台不支持或渲染不可用时自动降级纯文本。"""
         if self.ctx and self.cfg.render.enable_cards and not self._platform_no_image(platform):
-            render = getattr(self.ctx, "render", None)
-            if render is not None:
+            if getattr(self.ctx, "render", None) is not None:
                 try:
                     scale = float(self.cfg.render.card_scale or 2.0)
                     b64 = self._help_png.get(scale)
                     if not b64:
-                        html_str, vp_w, vp_h = build_help_card_html()
-                        res = await render.html2png(
-                            html_str,
-                            selector=".card",
-                            viewport={"width": vp_w + 40, "height": vp_h + 40},
-                            device_scale_factor=scale,
-                            omit_background=True,
-                            wait_until="domcontentloaded",
-                            allow_network=False,
+                        async def _build_help() -> tuple[str, int, int, bool]:
+                            h, w, vh = build_help_card_html()
+                            return h, w, vh, True
+
+                        b64 = await self._render_html_cached(
+                            cache_key=("__help__", scale),
+                            html_builder=_build_help,
+                            ttl_seconds=86400.0,
+                            disk_persist=True,
+                            min_height=600,
                             render_timeout_ms=10000,
                         )
-                        b64 = res.get("image_base64") if isinstance(res, dict) else None
                         if b64:
-                            self._help_png[scale] = str(b64)
+                            self._help_png[scale] = b64
                     if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
                         return True, "已发送帮助卡片", 2
                 except Exception as exc:
@@ -1143,14 +1414,17 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         help_msg = (
             "【明日方舟wiki · 指令手册】\n"
             "• /方舟 干员 [板块]  — 总览 · 技能 · 模组 · 材料 · 档案\n"
-            "• /公招 词条 或 附图  — 算公招保底（支持带图或回复截图识图）\n"
-            "• /方舟 敌人 名称 [级别]  — 查 BOSS 与敌人数值、免疫与机制\n"
-            "• /立绘 干员 [版本]  — 精二 · 初始 · 皮肤 · 列表\n"
-            "• /方舟 总计 干员 [范围]  — 精二专三模组材料总账\n"
-            "• /方舟 语音 干员 [关键词]  — 干员台词彩蛋（仅发文字，不含语音）\n"
+            "• /方舟 刷取 材料名  — 企鹅物流×一图流刷取效率与合成推荐\n"
+            "• /公招 词条 或 附图  — 算公招保底（支持带图、回复或先发图识词）\n"
+            "• /方舟 敌人 名称 [满级/级别]  — BOSS 数值、天赋、免疫与机制\n"
+            "• /方舟 对比 干员A 干员B  — 双栏面板、天赋技能与模组对比\n"
+            "• /方舟 总计 干员 [范围]  — 精二/专一至专三/模组一键总账\n"
+            "• /立绘 干员 [版本]  — 高清精二 · 初始 · 皮肤 · 列表\n"
+            "• /方舟 运势  — 每日罗德岛战术运势签与宜忌\n"
+            "• /方舟 十连 [卡池] · /方舟 水位  — 50 抽软保底模拟十连寻访\n"
             "• /方舟 卡池 · /方舟 活动  — 当期寻访与活动官方海报图\n"
-            "• /方舟 别名 列表·添加·删除  — 自定义黑话（增删限管理）\n"
-            "• /方舟 缓存 · /方舟 清理缓存  — 查看或清空本地缓存（清理限管理）"
+            "• /方舟 语音 干员 [词]  — 干员中文台词彩蛋（仅文字）\n"
+            "• /方舟 别名 / 缓存 / 清理缓存  — 黑话与缓存管理"
         )
         return await self._command_reply(stream_id, help_msg, "已发送帮助文本", platform=platform)
 
@@ -1161,7 +1435,7 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         *,
         platform: str = "",
     ) -> tuple[bool, str, int]:
-        """计算公开招募保底组合；优先发送黑曜石金箔半身像卡片图，不可用时自动降级纯文本。"""
+        """计算公开招募保底组合；优先发送晴空晶格半身像卡片图，失败无缝降级纯文本。"""
         if not self._prts or not self.ctx:
             return False, "", 0
         try:
@@ -1174,38 +1448,23 @@ class ArknightsWikiPlugin(MaiBotPlugin):
             return await self._command_reply(stream_id, msg, "已发送公招提示", platform=platform)
 
         if self.cfg.render.enable_cards and not self._platform_no_image(platform):
-            render = getattr(self.ctx, "render", None)
-            if render is not None:
+            if getattr(self.ctx, "render", None) is not None:
                 try:
-                    now = time.time()
                     scale = float(self.cfg.render.card_scale or 2.0)
                     ckey = ("__recruit__", "|".join(sorted(data["tags"])), "", scale)
-                    hit = self._card_png.get(ckey)
-                    if hit and now - hit[0] < 3600.0:
-                        b64 = hit[1]
-                    else:
-                        html_str, vp_w, vp_h, complete = await build_recruit_card_html(self._prts, data)
-                        res = await render.html2png(
-                            html_str,
-                            selector=".card",
-                            viewport={"width": vp_w + 40, "height": max(360, vp_h)},
-                            device_scale_factor=scale,
-                            omit_background=True,
-                            wait_until="domcontentloaded",
-                            allow_network=False,
-                            render_timeout_ms=15000,
-                        )
-                        b64 = res.get("image_base64") if isinstance(res, dict) else None
-                        if b64 and complete:
-                            self._card_png[ckey] = (now, str(b64))
-                            while len(self._card_png) > 24:
-                                self._card_png.pop(next(iter(self._card_png)))
+                    b64 = await self._render_html_cached(
+                        cache_key=ckey,
+                        html_builder=lambda: build_recruit_card_html(self._prts, data),
+                        ttl_seconds=3600.0,
+                        disk_persist=True,
+                        min_height=360,
+                    )
                     if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
                         return True, "已发送公招卡片图", 2
                 except Exception as exc:
-                    self.ctx.logger.warning(f"[明日方舟wiki插件] 公招卡片渲染或发送失败: {_exc_text(exc)}")
-                return await self._command_reply(stream_id, "公招卡片图渲染或发送失败，请稍后重试。", "公招出图失败", platform=platform)
+                    self.ctx.logger.warning(f"[明日方舟wiki插件] 公招卡片渲染或发送失败（已降级纯文本）: {_exc_text(exc)}")
 
+        # 渲染或发图失败时统一顺滑降级为纯文本公招组合，绝不让博士白跑一趟
         reply = self._prts.format_recruit_text(data)
         return await self._command_reply(stream_id, reply, "已发送公招计算结果", platform=platform)
 
@@ -1217,7 +1476,7 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         *,
         platform: str = "",
     ) -> tuple[bool, str, int]:
-        """查询 BOSS/敌人数值与机制；优先发黑曜石档案卡片图，不可用时自动降级纯文本。"""
+        """查询 BOSS/敌人数值与机制；优先发晴空晶格档案卡片图，不可用时自动降级纯文本。"""
         if not self._prts or not self.ctx:
             return False, "", 0
         try:
@@ -1229,32 +1488,17 @@ class ArknightsWikiPlugin(MaiBotPlugin):
             return await self._command_reply(stream_id, f"未在 PRTS Wiki 找到敌人或 BOSS「{target}」。", "未找到敌人", platform=platform)
 
         if self.cfg.render.enable_cards and not self._platform_no_image(platform):
-            render = getattr(self.ctx, "render", None)
-            if render is not None:
+            if getattr(self.ctx, "render", None) is not None:
                 try:
-                    now = time.time()
                     scale = float(self.cfg.render.card_scale or 2.0)
                     ckey = ("__enemy__", en["name"], str(en.get("level_index", 0)), scale)
-                    hit = self._card_png.get(ckey)
-                    if hit and now - hit[0] < 3600.0:
-                        b64 = hit[1]
-                    else:
-                        html_str, vp_w, vp_h, complete = await build_enemy_card_html(self._prts, en)
-                        res = await render.html2png(
-                            html_str,
-                            selector=".card",
-                            viewport={"width": vp_w + 40, "height": max(360, vp_h)},
-                            device_scale_factor=scale,
-                            omit_background=True,
-                            wait_until="domcontentloaded",
-                            allow_network=False,
-                            render_timeout_ms=15000,
-                        )
-                        b64 = res.get("image_base64") if isinstance(res, dict) else None
-                        if b64 and complete:
-                            self._card_png[ckey] = (now, str(b64))
-                            while len(self._card_png) > 24:
-                                self._card_png.pop(next(iter(self._card_png)))
+                    b64 = await self._render_html_cached(
+                        cache_key=ckey,
+                        html_builder=lambda: build_enemy_card_html(self._prts, en),
+                        ttl_seconds=3600.0,
+                        disk_persist=True,
+                        min_height=360,
+                    )
                     if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
                         return True, f"已发送 {en['name']} 敌方档案卡", 2
                 except Exception as exc:
@@ -1269,7 +1513,7 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         focus: str = "events",
         platform: str = "",
     ) -> tuple[bool, str, int]:
-        """查询国服当期寻访卡池或当期活动；优先发黑曜石官方横幅海报卡，不可用时自动降级纯文本。"""
+        """查询国服当期寻访卡池或当期活动；优先发官方横幅海报卡，不可用时自动降级纯文本。"""
         if not self._prts or not self.ctx:
             return False, "", 0
         try:
@@ -1288,32 +1532,17 @@ class ArknightsWikiPlugin(MaiBotPlugin):
             return await self._command_reply(stream_id, tip, "暂无当期数据", platform=platform)
 
         if self.cfg.render.enable_cards and not self._platform_no_image(platform):
-            render = getattr(self.ctx, "render", None)
-            if render is not None:
+            if getattr(self.ctx, "render", None) is not None:
                 try:
-                    now = time.time()
                     scale = float(self.cfg.render.card_scale or 2.0)
                     ckey = ("__events__", focus, "", scale)
-                    hit = self._card_png.get(ckey)
-                    if hit and now - hit[0] < 900.0:
-                        b64 = hit[1]
-                    else:
-                        html_str, vp_w, vp_h, complete = await build_events_card_html(self._prts, data, focus=focus)
-                        res = await render.html2png(
-                            html_str,
-                            selector=".card",
-                            viewport={"width": vp_w + 40, "height": max(380, vp_h)},
-                            device_scale_factor=scale,
-                            omit_background=True,
-                            wait_until="domcontentloaded",
-                            allow_network=False,
-                            render_timeout_ms=15000,
-                        )
-                        b64 = res.get("image_base64") if isinstance(res, dict) else None
-                        if b64 and complete:
-                            self._card_png[ckey] = (now, str(b64))
-                            while len(self._card_png) > 24:
-                                self._card_png.pop(next(iter(self._card_png)))
+                    b64 = await self._render_html_cached(
+                        cache_key=ckey,
+                        html_builder=lambda: build_events_card_html(self._prts, data, focus=focus),
+                        ttl_seconds=900.0,
+                        disk_persist=True,
+                        min_height=380,
+                    )
                     if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
                         label = "已发送当期寻访卡池图" if focus == "gacha" else "已发送当期活动海报图"
                         return True, label, 2
@@ -1332,7 +1561,7 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         *,
         platform: str = "",
     ) -> tuple[bool, str, int]:
-        """汇总干员养成材料总账；优先发黑曜石金箔总账卡片图，不可用时自动降级纯文本。"""
+        """汇总干员养成材料总账；优先发总账卡片图，不可用时自动降级纯文本。"""
         if not self._prts or not self.ctx:
             return False, "", 0
         try:
@@ -1345,32 +1574,17 @@ class ArknightsWikiPlugin(MaiBotPlugin):
 
         op_name = data["op"]["name"]
         if self.cfg.render.enable_cards and not self._platform_no_image(platform):
-            render = getattr(self.ctx, "render", None)
-            if render is not None:
+            if getattr(self.ctx, "render", None) is not None:
                 try:
-                    now = time.time()
                     scale = float(self.cfg.render.card_scale or 2.0)
                     ckey = ("__summary__", op_name, "|".join(data.get("included") or []), scale)
-                    hit = self._card_png.get(ckey)
-                    if hit and now - hit[0] < 3600.0:
-                        b64 = hit[1]
-                    else:
-                        html_str, vp_w, vp_h, complete = await build_material_summary_card_html(self._prts, data)
-                        res = await render.html2png(
-                            html_str,
-                            selector=".card",
-                            viewport={"width": vp_w + 40, "height": max(340, vp_h)},
-                            device_scale_factor=scale,
-                            omit_background=True,
-                            wait_until="domcontentloaded",
-                            allow_network=False,
-                            render_timeout_ms=15000,
-                        )
-                        b64 = res.get("image_base64") if isinstance(res, dict) else None
-                        if b64 and complete:
-                            self._card_png[ckey] = (now, str(b64))
-                            while len(self._card_png) > 24:
-                                self._card_png.pop(next(iter(self._card_png)))
+                    b64 = await self._render_html_cached(
+                        cache_key=ckey,
+                        html_builder=lambda: build_material_summary_card_html(self._prts, data),
+                        ttl_seconds=3600.0,
+                        disk_persist=True,
+                        min_height=340,
+                    )
                     if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
                         return True, f"已发送 {op_name} 材料总账卡", 2
                 except Exception as exc:
@@ -1388,7 +1602,7 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         *,
         platform: str = "",
     ) -> tuple[bool, str, int]:
-        """查询干员中文语音台词；优先发黑曜石金箔语音记录卡（纯文字台词），不可用时自动降级纯文本。"""
+        """查询干员中文语音台词；优先发语音记录卡（纯文字台词），不可用时自动降级纯文本。"""
         if not self._prts or not self.ctx:
             return False, "", 0
         try:
@@ -1402,32 +1616,17 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         op_name = data["op"]["name"]
         is_random = bool(data.get("is_random"))
         if self.cfg.render.enable_cards and not self._platform_no_image(platform):
-            render = getattr(self.ctx, "render", None)
-            if render is not None:
+            if getattr(self.ctx, "render", None) is not None:
                 try:
-                    now = time.time()
                     scale = float(self.cfg.render.card_scale or 2.0)
-                    ckey = ("__voice__", op_name, str(keyword or "").strip().lower(), scale)
-                    hit = None if is_random else self._card_png.get(ckey)
-                    if hit and now - hit[0] < 3600.0:
-                        b64 = hit[1]
-                    else:
-                        html_str, vp_w, vp_h, complete = await build_voice_card_html(self._prts, data)
-                        res = await render.html2png(
-                            html_str,
-                            selector=".card",
-                            viewport={"width": vp_w + 40, "height": max(340, vp_h)},
-                            device_scale_factor=scale,
-                            omit_background=True,
-                            wait_until="domcontentloaded",
-                            allow_network=False,
-                            render_timeout_ms=15000,
-                        )
-                        b64 = res.get("image_base64") if isinstance(res, dict) else None
-                        if b64 and complete and not is_random:
-                            self._card_png[ckey] = (now, str(b64))
-                            while len(self._card_png) > 24:
-                                self._card_png.pop(next(iter(self._card_png)))
+                    ckey = None if is_random else ("__voice__", op_name, str(keyword or "").strip().lower(), scale)
+                    b64 = await self._render_html_cached(
+                        cache_key=ckey,
+                        html_builder=lambda: build_voice_card_html(self._prts, data),
+                        ttl_seconds=3600.0,
+                        disk_persist=not is_random,
+                        min_height=340,
+                    )
                     if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
                         return True, f"已发送 {op_name} 语音记录卡", 2
                 except Exception as exc:
@@ -1445,7 +1644,7 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         *,
         platform: str = "",
     ) -> tuple[bool, str, int]:
-        """查询干员机密档案；优先发黑曜石金箔档案卡，不可用或非干员时自动降级纯文本。"""
+        """查询干员机密档案；优先发档案卡，不可用或非干员时自动降级纯文本。"""
         if not self._prts or not self.ctx:
             return False, "", 0
         try:
@@ -1454,33 +1653,18 @@ class ArknightsWikiPlugin(MaiBotPlugin):
             data = {"ok": False}
 
         if data.get("ok") and self.cfg.render.enable_cards and not self._platform_no_image(platform):
-            render = getattr(self.ctx, "render", None)
-            if render is not None:
+            if getattr(self.ctx, "render", None) is not None:
                 op_name = data["op"]["name"]
                 try:
-                    now = time.time()
                     scale = float(self.cfg.render.card_scale or 2.0)
                     ckey = ("__lore__", op_name, str(detail or "").strip().lower(), scale)
-                    hit = self._card_png.get(ckey)
-                    if hit and now - hit[0] < 3600.0:
-                        b64 = hit[1]
-                    else:
-                        html_str, vp_w, vp_h, complete = await build_lore_card_html(self._prts, data)
-                        res = await render.html2png(
-                            html_str,
-                            selector=".card",
-                            viewport={"width": vp_w + 40, "height": max(360, vp_h)},
-                            device_scale_factor=scale,
-                            omit_background=True,
-                            wait_until="domcontentloaded",
-                            allow_network=False,
-                            render_timeout_ms=15000,
-                        )
-                        b64 = res.get("image_base64") if isinstance(res, dict) else None
-                        if b64 and complete:
-                            self._card_png[ckey] = (now, str(b64))
-                            while len(self._card_png) > 24:
-                                self._card_png.pop(next(iter(self._card_png)))
+                    b64 = await self._render_html_cached(
+                        cache_key=ckey,
+                        html_builder=lambda: build_lore_card_html(self._prts, data),
+                        ttl_seconds=3600.0,
+                        disk_persist=True,
+                        min_height=360,
+                    )
                     if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
                         return True, f"已发送 {op_name} 机密档案卡", 2
                 except Exception as exc:
@@ -1491,6 +1675,187 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         except Exception as exc:
             reply = f"查询干员档案失败：{_exc_text(exc)}"
         return await self._command_reply(stream_id, reply, "已发送干员档案", platform=platform)
+
+    async def _send_drop_rate_card_or_text(
+        self,
+        stream_id: str,
+        query: str,
+        *,
+        platform: str = "",
+    ) -> tuple[bool, str, int]:
+        """查询材料最佳刷取关卡（企鹅物流 × 一图流）；优先发效率推荐卡，不可用自动降级纯文本。"""
+        if not self._drops or not self._prts or not self.ctx:
+            return False, "", 0
+        try:
+            data = await self._drops.query_material_drops_struct(query)
+        except Exception as exc:
+            return await self._command_reply(stream_id, f"查询材料刷取效率失败：{_exc_text(exc)}", "刷取查询失败", platform=platform)
+
+        if not data.get("ok"):
+            return await self._command_reply(stream_id, str(data.get("error") or "未找到对应材料。"), "未找到材料", platform=platform)
+
+        mat_name = data["item"]["name"]
+        if self.cfg.render.enable_cards and not self._platform_no_image(platform):
+            if getattr(self.ctx, "render", None) is not None:
+                try:
+                    scale = float(self.cfg.render.card_scale or 2.0)
+                    ckey = ("__drops__", mat_name, data.get("cache_token") or data.get("updated_at", ""), scale)
+                    b64 = await self._render_html_cached(
+                        cache_key=ckey,
+                        html_builder=lambda: build_drop_rate_card_html(self._prts, data),
+                        ttl_seconds=3600.0,
+                        disk_persist=True,
+                        min_height=380,
+                    )
+                    if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
+                        return True, f"已发送 {mat_name} 刷取效率卡", 2
+                except Exception as exc:
+                    self.ctx.logger.warning(f"[明日方舟wiki插件] 材料刷取卡渲染失败（已降级纯文本）: {_exc_text(exc)}")
+
+        return await self._command_reply(
+            stream_id, self._drops.format_drop_rate_text(data), f"已发送 {mat_name} 刷取推荐", platform=platform,
+        )
+
+    async def _send_fortune_card_or_text(
+        self,
+        stream_id: str,
+        user_id: str,
+        user_name: str = "",
+        *,
+        platform: str = "",
+    ) -> tuple[bool, str, int]:
+        """发送罗德岛博士今日运势签卡片（每人每日固定一签）。"""
+        if not self._prts or not self.ctx:
+            return False, "", 0
+        roster: Optional[list[dict[str, Any]]] = None
+        try:
+            roster = await self._prts.get_operator_roster()
+        except Exception:
+            roster = None
+        fortune = compute_daily_fortune(user_id=user_id, user_name=user_name, roster=roster)
+
+        if self.cfg.render.enable_cards and not self._platform_no_image(platform):
+            if getattr(self.ctx, "render", None) is not None:
+                try:
+                    scale = float(self.cfg.render.card_scale or 2.0)
+                    ckey = ("__fortune__", _norm_token(user_id) or "doc", fortune["date"], scale)
+                    b64 = await self._render_html_cached(
+                        cache_key=ckey,
+                        html_builder=lambda: build_fortune_card_html(self._prts, fortune),
+                        ttl_seconds=21600.0,
+                        disk_persist=True,
+                        min_height=560,
+                    )
+                    if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
+                        return True, f"已发送 {fortune['doctor_name']} 今日运势签", 2
+                except Exception as exc:
+                    self.ctx.logger.warning(f"[明日方舟wiki插件] 今日运势卡渲染失败（已降级纯文本）: {_exc_text(exc)}")
+
+        return await self._command_reply(
+            stream_id, format_daily_fortune_text(fortune), "已发送今日运势", platform=platform,
+        )
+
+    async def _send_gacha_sim_card_or_text(
+        self,
+        stream_id: str,
+        user_id: str,
+        user_name: str = "",
+        *,
+        pool_hint: str = "",
+        platform: str = "",
+    ) -> tuple[bool, str, int]:
+        """执行真实概率 50 抽软保底模拟十连寻访并发送炫光出货单。"""
+        if not self._prts or not self._store or not self.ctx:
+            return False, "", 0
+        roster: Optional[list[dict[str, Any]]] = None
+        pool_name = pool_hint.strip()
+        try:
+            roster_res, ev_res = await asyncio.gather(
+                self._prts.get_operator_roster(),
+                self._prts.get_current_events_struct() if not pool_name else asyncio.sleep(0, result=None),
+                return_exceptions=True,
+            )
+            if isinstance(roster_res, list) and roster_res:
+                roster = roster_res
+            if not pool_name and isinstance(ev_res, dict):
+                gachas = [g for g in (ev_res.get("gachas") or []) if not g.get("is_soon")]
+                if gachas:
+                    pool_name = str(gachas[0].get("name") or "").strip()
+        except Exception:
+            pass
+
+        sim_data = await asyncio.to_thread(
+            simulate_gacha_ten,
+            self._store,
+            _norm_token(user_id) or "anon",
+            doctor_name=user_name,
+            pool_name=pool_name,
+            roster=roster,
+        )
+
+        if self.cfg.render.enable_cards and not self._platform_no_image(platform):
+            if getattr(self.ctx, "render", None) is not None:
+                try:
+                    b64 = await self._render_html_cached(
+                        cache_key=None,  # 每次十连结果实时变化，不缓存整卡，半身像走 L1/L2 秒出
+                        html_builder=lambda: build_gacha_sim_card_html(self._prts, sim_data),
+                        disk_persist=False,
+                        min_height=600,
+                    )
+                    if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
+                        return True, f"已发送模拟十连出货单（{sim_data['badge']}）", 2
+                except Exception as exc:
+                    self.ctx.logger.warning(f"[明日方舟wiki插件] 模拟十连卡渲染失败（已降级纯文本）: {_exc_text(exc)}")
+
+        return await self._command_reply(
+            stream_id, format_gacha_sim_text(sim_data), "已发送模拟十连结果", platform=platform,
+        )
+
+    async def _send_compare_card_or_text(
+        self,
+        stream_id: str,
+        target_a: str,
+        target_b: str,
+        *,
+        platform: str = "",
+    ) -> tuple[bool, str, int]:
+        """并发查询两位干员并发送双栏战术对比卡片。"""
+        if not self._prts or not self.ctx:
+            return False, "", 0
+        try:
+            op_a, op_b = await asyncio.gather(
+                self._prts.get_operator_struct(target_a),
+                self._prts.get_operator_struct(target_b),
+            )
+        except Exception as exc:
+            return await self._command_reply(stream_id, f"干员对比查询失败：{_exc_text(exc)}", "对比查询失败", platform=platform)
+
+        if not op_a:
+            return await self._command_reply(stream_id, f"未在 PRTS Wiki 找到干员「{target_a}」。", "未找到干员", platform=platform)
+        if not op_b:
+            return await self._command_reply(stream_id, f"未在 PRTS Wiki 找到干员「{target_b}」。", "未找到干员", platform=platform)
+
+        cmp_data = build_compare_struct(op_a, op_b)
+        if self.cfg.render.enable_cards and not self._platform_no_image(platform):
+            if getattr(self.ctx, "render", None) is not None:
+                try:
+                    scale = float(self.cfg.render.card_scale or 2.0)
+                    ckey = ("__compare__", op_a["name"], op_b["name"], scale)
+                    b64 = await self._render_html_cached(
+                        cache_key=ckey,
+                        html_builder=lambda: build_compare_card_html(self._prts, cmp_data),
+                        ttl_seconds=3600.0,
+                        disk_persist=True,
+                        min_height=700,
+                    )
+                    if b64 and _send_ok(await self.ctx.send.image(str(b64), stream_id=stream_id)):
+                        return True, f"已发送 {op_a['name']} VS {op_b['name']} 对比卡", 2
+                except Exception as exc:
+                    self.ctx.logger.warning(f"[明日方舟wiki插件] 干员对比卡渲染失败（已降级纯文本）: {_exc_text(exc)}")
+
+        return await self._command_reply(
+            stream_id, format_compare_text(cmp_data), f"已发送 {op_a['name']} VS {op_b['name']} 对比", platform=platform,
+        )
 
     @staticmethod
     def _extract_image_and_reply_from_msg(msg: Any) -> tuple[str, str]:
@@ -1687,31 +2052,31 @@ class ArknightsWikiPlugin(MaiBotPlugin):
 
     @Tool(
         name="ak_wiki_query",
-        description="查《明日方舟》PRTS Wiki（支持外号）。查材料/模组时自动发卡片图。",
+        description="查《明日方舟》PRTS Wiki（支持外号）。查材料/模组/总账/敌人/活动/卡池时自动发卡片图。",
         parameters=[
             ToolParameterInfo(
                 name="target",
                 param_type=ToolParamType.STRING,
-                description="干员名、外号或词条名（查活动可留空）",
+                description="干员名、外号或词条名（查活动或卡池可留空）",
                 required=False,
             ),
             ToolParameterInfo(
                 name="section",
                 param_type=ToolParamType.STRING,
-                description="板块：overview总览/skills技能/modules模组/materials材料/summary材料总账/enemy敌人BOSS/voice语音/events当期活动/lore档案/wiki词条",
+                description="板块：overview总览/skills技能/modules模组/materials材料/summary材料总账/enemy敌人BOSS/voice语音/events当期活动/gacha当期卡池/lore档案/wiki词条",
                 required=False,
-                enum_values=["overview", "skills", "modules", "materials", "summary", "enemy", "voice", "events", "lore", "wiki"],
+                enum_values=["overview", "skills", "modules", "materials", "summary", "enemy", "voice", "events", "gacha", "lore", "wiki"],
             ),
             ToolParameterInfo(
                 name="detail",
                 param_type=ToolParamType.STRING,
-                description="可选聚焦词（如 精二/三技能/模组/戳一戳/随机）",
+                description="可选聚焦词（如 精二/三技能专二/X模/满级/戳一戳/随机）",
                 required=False,
             ),
             ToolParameterInfo(
                 name="send_card",
                 param_type=ToolParamType.BOOLEAN,
-                description="是否发高清卡片图（materials/modules 默认开启）",
+                description="是否发高清卡片图（材料/模组/总账/敌人/活动/卡池默认开启）",
                 required=False,
             ),
         ],
@@ -1732,21 +2097,21 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         if not allowed:
             return {"success": False, "content": "当前会话未开启明日方舟wiki插件。", "error": "当前会话未开启明日方舟wiki插件。"}
         sec = str(section or "overview").strip().lower()
-        if sec not in ("events", "event", "活动", "卡池", "寻访") and not str(target or "").strip():
+        if sec not in ("events", "event", "活动", "gacha", "pool", "卡池", "寻访") and not str(target or "").strip():
             return {"success": False, "content": "请提供要查询的干员名或词条名。", "error": "请提供要查询的干员名或词条名。"}
         try:
             text = await self._prts.query_wiki(target=str(target).strip(), section=sec, detail=str(detail or ""))
         except Exception as exc:
             return {"success": False, "content": f"查询 PRTS Wiki 失败：{_exc_text(exc)}", "error": f"查询 PRTS Wiki 失败：{_exc_text(exc)}"}
         text = self._sanitize_for_platform(text, plat)
-        # 控制回传给 LLM 的单次文本上限，避免超长词条消耗过多输入 Token
         if len(text) > 1200:
             text = text[:1185].rstrip() + "\n…（内容过长已精简）"
 
-        # 决定是否附发 2x 高清战术卡片图（聊天查材料/模组/总账/敌人/活动卡池默认开启，不支持发图平台自动跳过）
         is_enemy_sec = sec in ("enemy", "boss", "敌人", "领袖")
         is_events_sec = sec in ("events", "event", "活动", "卡池", "寻访", "gacha", "pool")
         is_summary_sec = sec in ("summary", "总计", "汇总", "总账")
+        is_voice_sec = sec in ("voice", "voices", "语音", "台词")
+        is_lore_sec = sec in ("lore", "story", "档案", "故事", "履历")
         want_card = (
             bool(send_card)
             if send_card is not None
@@ -1754,10 +2119,10 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         )
         card_sent = False
         if want_card and stream_id and not self._platform_no_image(plat):
+            now = time.time()
             if is_events_sec:
                 ev_focus = "gacha" if sec in ("卡池", "寻访", "gacha", "pool") else "events"
                 dedup_key = (stream_id, "__events__", ev_focus)
-                now = time.time()
                 if (now - self._recent_cards.get(dedup_key, 0.0)) >= 15.0:
                     ok_ev, _, _ = await self._send_events_card_or_text(stream_id, focus=ev_focus, platform=plat)
                     if ok_ev:
@@ -1765,28 +2130,38 @@ class ArknightsWikiPlugin(MaiBotPlugin):
                         card_sent = True
             elif is_summary_sec:
                 dedup_key = (stream_id, "__summary__", f"{str(target).strip()}|{str(detail or '').strip()}")
-                now = time.time()
                 if (now - self._recent_cards.get(dedup_key, 0.0)) >= 15.0:
                     ok_s, _, _ = await self._send_summary_card_or_text(
-                        stream_id=stream_id,
-                        target=str(target).strip(),
-                        detail=str(detail or ""),
-                        platform=plat,
+                        stream_id=stream_id, target=str(target).strip(), detail=str(detail or ""), platform=plat,
                     )
                     if ok_s:
                         self._recent_cards[dedup_key] = now
                         card_sent = True
             elif is_enemy_sec:
                 dedup_key = (stream_id, "__enemy__", f"{str(target).strip()}|{str(detail or '').strip()}")
-                now = time.time()
                 if (now - self._recent_cards.get(dedup_key, 0.0)) >= 15.0:
                     ok_e, _, _ = await self._send_enemy_card_or_text(
-                        stream_id=stream_id,
-                        target=str(target).strip(),
-                        detail=str(detail or ""),
-                        platform=plat,
+                        stream_id=stream_id, target=str(target).strip(), detail=str(detail or ""), platform=plat,
                     )
                     if ok_e:
+                        self._recent_cards[dedup_key] = now
+                        card_sent = True
+            elif is_voice_sec:
+                dedup_key = (stream_id, "__voice__", f"{str(target).strip()}|{str(detail or '').strip()}")
+                if (now - self._recent_cards.get(dedup_key, 0.0)) >= 10.0:
+                    ok_v, _, _ = await self._send_voice_card_or_text(
+                        stream_id=stream_id, target=str(target).strip(), keyword=str(detail or ""), platform=plat,
+                    )
+                    if ok_v:
+                        self._recent_cards[dedup_key] = now
+                        card_sent = True
+            elif is_lore_sec:
+                dedup_key = (stream_id, "__lore__", f"{str(target).strip()}|{str(detail or '').strip()}")
+                if (now - self._recent_cards.get(dedup_key, 0.0)) >= 15.0:
+                    ok_l, _, _ = await self._send_lore_card_or_text(
+                        stream_id=stream_id, target=str(target).strip(), detail=str(detail or ""), platform=plat,
+                    )
+                    if ok_l:
                         self._recent_cards[dedup_key] = now
                         card_sent = True
             else:
@@ -1801,6 +2176,101 @@ class ArknightsWikiPlugin(MaiBotPlugin):
             stop_now = bool(self.cfg.render.stop_planner_after_image)
             return {"success": True, "content": "已发送高清卡片图。", "stop_after_execution": stop_now}
         return {"success": True, "content": text}
+
+    @Tool(
+        name="ak_drop_rate",
+        description="查《明日方舟》材料去哪刷效率最高（企鹅物流×一图流，支持大土块/海胆/薯条等黑话与错字），自动发刷取效率卡片图。",
+        parameters=[
+            ToolParameterInfo(
+                name="material",
+                param_type=ToolParamType.STRING,
+                description="材料名或简称（如 固源岩组、扭转醇、炽合金、半自然溶剂、白马醇）",
+                required=True,
+            ),
+        ],
+        visibility="visible",
+    )
+    async def tool_drop_rate(self, material: str = "", **kwargs: Any) -> dict[str, Any]:
+        if not self._is_enabled() or not self._drops or not self.ctx:
+            return {"success": False, "content": "明日方舟wiki插件未启用。", "error": "明日方舟wiki插件未启用。"}
+        stream_id, gid, uid, plat = self._extract_stream_and_ids(kwargs)
+        allowed, plat = await self._scope_allowed_async(
+            stream_id=stream_id, group_id=gid, user_id=uid, platform=plat, group_name=_message_group_name(kwargs),
+        )
+        if not allowed:
+            return {"success": False, "content": "当前会话未开启明日方舟wiki插件。", "error": "当前会话未开启明日方舟wiki插件。"}
+        q = str(material or "").strip()
+        if not q:
+            return {"success": False, "content": "请提供要查刷取效率的材料名称。", "error": "缺少材料名"}
+
+        if stream_id and self.cfg.render.auto_card_in_chat and not self._platform_no_image(plat):
+            dedup_key = (stream_id, "__drops__", q.lower())
+            now = time.time()
+            if (now - self._recent_cards.get(dedup_key, 0.0)) >= 12.0:
+                ok, summary, _ = await self._send_drop_rate_card_or_text(stream_id, q, platform=plat)
+                if ok:
+                    self._recent_cards[dedup_key] = now
+                    return {"success": True, "content": summary, "stop_after_execution": bool(self.cfg.render.stop_planner_after_image)}
+        try:
+            data = await self._drops.query_material_drops_struct(q)
+            txt = self._drops.format_drop_rate_text(data)
+            return {"success": bool(data.get("ok")), "content": self._sanitize_for_platform(txt, plat)}
+        except Exception as exc:
+            err = f"查询材料刷取效率失败：{_exc_text(exc)}"
+            return {"success": False, "content": err, "error": err}
+
+    @Tool(
+        name="ak_operator_compare",
+        description="双栏对比两位《明日方舟》干员满级面板、天赋技能与模组并发送对比卡片图。",
+        parameters=[
+            ToolParameterInfo(name="operator_a", param_type=ToolParamType.STRING, description="第一位干员名或外号", required=True),
+            ToolParameterInfo(name="operator_b", param_type=ToolParamType.STRING, description="第二位干员名或外号", required=True),
+        ],
+        visibility="visible",
+    )
+    async def tool_operator_compare(self, operator_a: str = "", operator_b: str = "", **kwargs: Any) -> dict[str, Any]:
+        if not self._is_enabled() or not self._prts or not self.ctx:
+            return {"success": False, "content": "明日方舟wiki插件未启用。", "error": "明日方舟wiki插件未启用。"}
+        stream_id, gid, uid, plat = self._extract_stream_and_ids(kwargs)
+        allowed, plat = await self._scope_allowed_async(
+            stream_id=stream_id, group_id=gid, user_id=uid, platform=plat, group_name=_message_group_name(kwargs),
+        )
+        if not allowed:
+            return {"success": False, "content": "当前会话未开启明日方舟wiki插件。", "error": "当前会话未开启明日方舟wiki插件。"}
+        a, b = str(operator_a or "").strip(), str(operator_b or "").strip()
+        if not a or not b:
+            return {"success": False, "content": "请提供两位需要对比的干员名称。", "error": "缺少干员名称"}
+        if stream_id and self.cfg.render.enable_cards and not self._platform_no_image(plat):
+            ok, summary, _ = await self._send_compare_card_or_text(stream_id, a, b, platform=plat)
+            if ok:
+                return {"success": True, "content": summary, "stop_after_execution": bool(self.cfg.render.stop_planner_after_image)}
+        op_a, op_b = await asyncio.gather(self._prts.get_operator_struct(a), self._prts.get_operator_struct(b))
+        if not op_a or not op_b:
+            return {"success": False, "content": "未找到对应干员，请检查名称。", "error": "未找到干员"}
+        return {"success": True, "content": format_compare_text(build_compare_struct(op_a, op_b))}
+
+    @Tool(
+        name="ak_daily_fortune",
+        description="为博士抽取今日《明日方舟》罗德岛战术运势签（每日宜忌、幸运干员与幸运词条）并发送运势卡片图。",
+        parameters=[],
+        visibility="visible",
+    )
+    async def tool_daily_fortune(self, **kwargs: Any) -> dict[str, Any]:
+        if not self._is_enabled() or not self._prts or not self.ctx:
+            return {"success": False, "content": "明日方舟wiki插件未启用。", "error": "明日方舟wiki插件未启用。"}
+        stream_id, gid, uid, plat = self._extract_stream_and_ids(kwargs)
+        allowed, plat = await self._scope_allowed_async(
+            stream_id=stream_id, group_id=gid, user_id=uid, platform=plat, group_name=_message_group_name(kwargs),
+        )
+        if not allowed:
+            return {"success": False, "content": "当前会话未开启明日方舟wiki插件。", "error": "当前会话未开启明日方舟wiki插件。"}
+        uname = _message_user_name(kwargs)
+        if stream_id and self.cfg.render.enable_cards and not self._platform_no_image(plat):
+            ok, summary, _ = await self._send_fortune_card_or_text(stream_id, uid, uname, platform=plat)
+            if ok:
+                return {"success": True, "content": summary, "stop_after_execution": bool(self.cfg.render.stop_planner_after_image)}
+        fortune = compute_daily_fortune(user_id=uid, user_name=uname)
+        return {"success": True, "content": format_daily_fortune_text(fortune)}
 
     @Tool(
         name="ak_send_illustration",
@@ -2032,7 +2502,7 @@ class ArknightsWikiPlugin(MaiBotPlugin):
 
     @Command(
         name="ak_wiki_cmd",
-        description="快捷查询明日方舟 PRTS Wiki：/方舟 <干员/词条> [技能|模组|材料|总计|语音|档案] 或 /方舟 活动/公招/别名/帮助/缓存",
+        description="快捷查询明日方舟 PRTS Wiki：/方舟 <干员/词条> [技能|模组|材料|总计|语音|档案] 或 /方舟 刷取/对比/运势/十连/水位/敌人/活动/卡池/公招/别名/帮助/缓存",
         pattern=_RE_WIKI_COMMAND.pattern,
     )
     async def cmd_wiki(self, **kwargs: Any) -> tuple[bool, str, int]:
@@ -2056,26 +2526,26 @@ class ArknightsWikiPlugin(MaiBotPlugin):
             if not await self._can_clear_cache(group_id=gid, user_id=uid, platform=plat, private=_is_private_command(kwargs)):
                 msg = "仅插件管理员可在群聊中执行清理缓存（可在插件配置 commands.admin_users 中添加管理员 ID）。"
                 return await self._command_reply(stream_id, msg, msg, platform=plat)
-            import asyncio
             self._prts.clear_memory_cache()
+            if self._drops:
+                self._drops.clear_memory_cache()
             self._recent_cards.clear()
             self._card_png.clear()
             self._help_png.clear()
             if self._store:
                 p_cnt, i_cnt, freed_mb = await asyncio.to_thread(self._store.clear_all)
-                msg = f"缓存已清空：移除 {p_cnt} 条词条缓存、{i_cnt} 张图片缓存（释放 {freed_mb} MB）。"
+                msg = f"缓存已清空：移除 {p_cnt} 条词条缓存、{i_cnt} 张图片与渲染缓存（释放 {freed_mb} MB，模拟寻访水位已保留）。"
             else:
                 msg = "内存缓存已清空。"
             return await self._command_reply(stream_id, msg, msg, platform=plat)
 
         if low_arg in ("缓存", "缓存状态", "cache", "stats"):
-            import asyncio
             if self._store:
                 st = await asyncio.to_thread(self._store.get_stats)
                 msg = (
                     f"明日方舟wiki缓存状态：词条 {st['pages']} 条 | 别名重定向 {st['redirects']} 条 | "
-                    f"立绘与图标 {st['images']} 张（{st['image_mb']} MB / 上限 {self.cfg.cache.image_cache_max_mb} MB）| "
-                    f"索引库 {st['db_kb']} KB\n（管理员发「/方舟 清理缓存」可清空）"
+                    f"图片与渲染缓存 {st['images']} 张（{st['image_mb']} MB / 上限 {self.cfg.cache.image_cache_max_mb} MB）| "
+                    f"内存热卡 {len(self._card_png)}/64 张 | 索引库 {st['db_kb']} KB\n（管理员发「/方舟 清理缓存」可清空）"
                 )
             else:
                 msg = "缓存仓库未初始化。"
@@ -2087,8 +2557,49 @@ class ArknightsWikiPlugin(MaiBotPlugin):
         if low_arg in ("活动", "当期活动", "events", "event"):
             return await self._send_events_card_or_text(stream_id, focus="events", platform=plat)
 
+        if low_arg in ("运势", "今日运势", "今日宜忌", "宜忌", "抽签", "fortune"):
+            return await self._send_fortune_card_or_text(
+                stream_id, uid, _message_user_name(kwargs), platform=plat,
+            )
+
+        if low_arg in ("水位", "抽卡统计", "寻访记录", "寻访统计", "pity"):
+            if not self._store:
+                return await self._command_reply(stream_id, "寻访统计尚未就绪。", "统计未就绪", platform=plat)
+            gst = await asyncio.to_thread(get_gacha_stats, self._store, _norm_token(uid) or "anon")
+            uname = _message_user_name(kwargs)
+            avg_txt = f"平均 {gst['avg_per_six']} 抽一金" if gst["six_count"] > 0 else "暂未出金"
+            msg = (
+                f"【{uname} · 罗德岛模拟寻访水位】\n"
+                f"• 当前水位：{gst['pity']} 抽未出 6★（下抽 6★ 概率 {gst['next_six_rate']}%）\n"
+                f"• 累计统计：{gst['total_pulls']} 抽 · 6★ ×{gst['six_count']} · 5★ ×{gst['five_count']}（{avg_txt}）\n"
+                f"• 最高十连纪录：单次十连 {gst['best_ten_six']} 金（发「/方舟 十连」继续模拟）"
+            )
+            return await self._command_reply(stream_id, msg, "已发送模拟寻访水位", platform=plat)
+
         parts = arg_str.split()
         p0 = parts[0].lower()
+
+        if p0 in ("十连", "抽卡", "模拟十连", "寻访模拟", "模拟抽卡", "pull", "ten"):
+            pool_hint = " ".join(parts[1:]).strip()
+            return await self._send_gacha_sim_card_or_text(
+                stream_id, uid, _message_user_name(kwargs), pool_hint=pool_hint, platform=plat,
+            )
+
+        if p0 in ("刷取", "掉率", "刷材料", "刷材", "刷", "drops", "farm"):
+            mat_q = " ".join(parts[1:]).strip()
+            if not mat_q:
+                tip = "用法：/方舟 刷取 <材料名或简称>，例：/方舟 刷取 固源岩组 或 /方舟 刷取 薯条"
+                return await self._command_reply(stream_id, tip, "已提示刷取用法", platform=plat)
+            return await self._send_drop_rate_card_or_text(stream_id, mat_q, platform=plat)
+
+        if p0 in ("对比", "比较", "pk", "vs", "compare"):
+            rest = " ".join(parts[1:]).strip()
+            # 兼容「玛恩纳 银灰」「玛恩纳 vs 银灰」「玛恩纳和银灰」
+            pair = [x.strip() for x in re.split(r"\s+(?:vs\.?|VS\.?|和|与|跟|对比|pk)\s+|\s+|vs|VS|和|与", rest) if x.strip()]
+            if len(pair) < 2:
+                tip = "用法：/方舟 对比 <干员A> <干员B>，例：/方舟 对比 玛恩纳 银灰"
+                return await self._command_reply(stream_id, tip, "已提示对比用法", platform=plat)
+            return await self._send_compare_card_or_text(stream_id, pair[0], pair[1], platform=plat)
 
         if p0 in ("别名", "黑话", "昵称", "alias"):
             msg = await self._handle_alias_subcmd(
@@ -2108,9 +2619,15 @@ class ArknightsWikiPlugin(MaiBotPlugin):
                         return await self._command_reply(stream_id, err, "公招截图识别失败", platform=plat)
                 elif raw_rest:
                     tags = extract_recruit_tags_from_text(raw_rest)
+            if not tags:
+                tip = "用法：/方舟 公招 <词条1> <词条2> ...，或带图 / 回复截图发 /公招（例：/公招 资深 控场 减速）"
+                return await self._command_reply(stream_id, tip, "已提示公招用法", platform=plat)
             return await self._send_recruit_card_or_text(stream_id, tags, platform=plat)
 
-        if p0 in ("敌人", "boss", "领袖", "enemy") and len(parts) >= 2:
+        if p0 in ("敌人", "boss", "领袖", "enemy"):
+            if len(parts) < 2:
+                tip = "用法：/方舟 敌人 <敌人名或外号> [级别/满级]，例：/方舟 敌人 爱国者 满级 或 /方舟 敌人 黑蛇"
+                return await self._command_reply(stream_id, tip, "已提示敌人用法", platform=plat)
             return await self._send_enemy_card_or_text(stream_id, parts[1], detail=" ".join(parts[2:]), platform=plat)
 
         if p0 in ("总计", "汇总", "总账", "缺口", "summary") and len(parts) >= 2:
@@ -2121,7 +2638,7 @@ class ArknightsWikiPlugin(MaiBotPlugin):
 
         # 只打了子命令、没带干员：直接给用法，别掉到词条检索里回一句「没找到『总计』」
         if p0 in ("总计", "汇总", "总账", "缺口", "summary"):
-            msg = "用法：/方舟 总计 <干员> [精二|一二三技能|模组]，例：/方舟 总计 维什戴尔 精二 三技能"
+            msg = "用法：/方舟 总计 <干员> [精二|一二三技能专二|X模]，例：/方舟 总计 维什戴尔 精二 三技能 模组"
             return await self._command_reply(stream_id, msg, "已提示材料总账用法", platform=plat)
         if p0 in ("语音", "台词", "voice"):
             msg = "用法：/方舟 语音 <干员> [戳一戳|信赖|交谈|随机]，例：/方舟 语音 叔叔 戳一戳"

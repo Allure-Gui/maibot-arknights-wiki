@@ -1,5 +1,6 @@
 # 运行时配置与缓存严禁提交到版本控制
 config.toml
+config_back/
 __pycache__/
 *.py[cod]
 *.db
